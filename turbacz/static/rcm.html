@@ -11,7 +11,9 @@
     <script src="/sentry-config.js"></script>
     <script src="/static/scripts/sentry.js"></script>
     <script src="/static/scripts/common.js"></script>
-    <link rel="stylesheet" href="/static/styles/rcm.css">
+    <!-- New URLs for files the mesh view changed: copies cached before /static
+        was revalidated would otherwise outlive the markup. -->
+    <link rel="stylesheet" href="/static/styles/rcm.css?v=2">
 </head>
 
 <body>
@@ -25,10 +27,31 @@
                     Connected
                 </span>
             </div>
+            <div class="view-switch" role="group" aria-label="View">
+                <button type="button" class="view-switch-btn" data-view-switch="connections" aria-pressed="true"
+                    onclick="setCanvasView('connections')" title="Buttons wired to relay outputs">Connections</button>
+                <button type="button" class="view-switch-btn" data-view-switch="mesh" aria-pressed="false"
+                    onclick="setCanvasView('mesh')" title="How the devices connect to each other and to the router">Mesh</button>
+            </div>
         </div>
         <div class="header-controls">
             <div id="toolbar">
-                <div class="toolbar-group">
+                <div class="toolbar-group mesh-only">
+                    <button id="meshLayoutButton" class="toolbar-btn btn-arrange" type="button"
+                        onclick="MeshView.toggleLayout()" title="Arrange the mesh as a tree or in rings around the root">
+                        <span>🌳</span> <span class="btn-text">Tree</span>
+                    </button>
+                    <button class="toolbar-btn btn-reset-positions" type="button" onclick="MeshView.fit()"
+                        title="Fit the whole mesh into view">
+                        <span>⤢</span> <span class="btn-text">Fit</span>
+                    </button>
+                    <button id="meshDetailsButton" class="toolbar-btn btn-settings" type="button"
+                        onclick="MeshView.toggleDetails()" aria-pressed="false" aria-controls="mesh-details"
+                        title="Summary, warnings and every device's details">
+                        <span>☰</span> <span class="btn-text">Details</span>
+                    </button>
+                </div>
+                <div class="toolbar-group connections-only">
                     <button class="toolbar-btn btn-primary" onclick="showAddSwitchModal()"
                         title="Add a new switch device">
                         <span>➕</span> <span class="btn-text">Add Switch</span>
@@ -38,7 +61,7 @@
                         <span>➕</span> <span class="btn-text">Add Relay</span>
                     </button>
                 </div>
-                <div class="toolbar-group">
+                <div class="toolbar-group connections-only">
                     <button class="toolbar-btn btn-update-switches" onclick="updateAllSwitches()"
                         title="Trigger OTA firmware update on all switches">
                         <span>⟳</span> <span class="btn-text">Switches</span>
@@ -48,7 +71,7 @@
                         <span>⟳</span> <span class="btn-text">Relays</span>
                     </button>
                 </div>
-                <div class="toolbar-group">
+                <div class="toolbar-group connections-only">
                     <button class="toolbar-btn btn-refresh" onclick="loadConfiguration()"
                         title="Reload device configuration from server">
                         <span>🔄</span> <span class="btn-text">Refresh</span>
@@ -66,7 +89,7 @@
                         <span>⟲</span> <span class="btn-text">Reset</span>
                     </button>
                 </div>
-                <div class="toolbar-group">
+                <div class="toolbar-group connections-only">
                     <button class="toolbar-btn btn-upload-switch" onclick="uploadFirmware('switch')"
                         title="Upload new firmware binary for switch devices">
                         <span>⬆</span> <span class="btn-text">Switch FW</span>
@@ -101,7 +124,20 @@
         <div id="canvas-wrapper">
             <div id="canvas-grid" aria-hidden="true"></div>
             <div id="canvas"></div>
+            <div id="mesh-canvas" class="mesh-only"></div>
         </div>
+        <aside id="mesh-details" class="mesh-details mesh-only" aria-label="Mesh details" hidden>
+            <div class="mesh-details-head">
+                <h2>Mesh</h2>
+                <button type="button" class="mesh-details-close" onclick="MeshView.toggleDetails(false)"
+                    aria-label="Hide mesh details" title="Hide">×</button>
+            </div>
+            <section class="mesh-section" id="mesh-summary"></section>
+            <section class="mesh-section" id="mesh-warnings"></section>
+            <section class="mesh-section" id="mesh-selected" hidden></section>
+            <section class="mesh-section" id="mesh-list"></section>
+        </aside>
+        <div id="mesh-tooltip" class="mesh-tooltip" role="tooltip" hidden></div>
     </div>
 
     <!-- Modals remain the same -->
@@ -401,7 +437,8 @@
     </div>
 
     <div id="rcm-toast" class="rcm-toast"></div>
-    <script src="/static/scripts/rcm.js" defer></script>
+    <script src="/static/scripts/rcm.js?v=2" defer></script>
+    <script src="/static/scripts/rcm-mesh.js" defer></script>
 </body>
 
 </html>

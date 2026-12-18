@@ -1875,7 +1875,8 @@ body.hide-device-metrics .signal-icon {
         font-size: 1.25rem;
     }
 
-    .toolbar-btn span {
+    /* The labels go; the icons stay, or the buttons are blank. */
+    .toolbar-btn .btn-text {
         display: none;
     }
 }
@@ -2060,4 +2061,713 @@ body.hide-device-metrics .signal-icon {
 
 .output-item.blind-linking-target .blind-link-btn {
     display: inline-block;
+}
+
+/* ========== MESH VIEW (rcm-mesh.js) ========== */
+
+.view-switch {
+    display: inline-flex;
+    gap: 0.25rem;
+    padding: 0.25rem;
+    border-radius: 8px;
+    background: var(--toolbar-group-bg);
+    border: 1px solid var(--toolbar-group-border);
+}
+
+.view-switch-btn {
+    padding: 0.45rem 0.85rem;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: 600 0.8rem 'Inter', sans-serif;
+    cursor: pointer;
+    transition: background 0.2s, color 0.2s;
+}
+
+.view-switch-btn:hover {
+    color: var(--text-primary);
+    background: rgba(148, 163, 184, 0.12);
+}
+
+.view-switch-btn[aria-pressed="true"] {
+    background: linear-gradient(135deg, var(--primary-color) 0%, var(--primary-dark) 100%);
+    color: white;
+    box-shadow: var(--shadow-md);
+}
+
+/* Each view shows its own tools. */
+body:not([data-rcm-view="mesh"]) .mesh-only,
+body[data-rcm-view="mesh"] .connections-only {
+    display: none !important;
+}
+
+/* Hidden, the wiring canvas keeps its layout: jsPlumb and the arrangements measure it. */
+body[data-rcm-view="mesh"] #canvas {
+    visibility: hidden;
+    pointer-events: none;
+}
+
+#mesh-canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 0;
+    height: 0;
+    overflow: visible;
+    transform-origin: 0 0;
+}
+
+/* The line hit areas set their own pointer-events, so they need saying too. */
+#canvas-wrapper.interacting #mesh-canvas,
+#canvas-wrapper.interacting .mesh-link-hit {
+    pointer-events: none;
+}
+
+#canvas-wrapper.interacting #mesh-canvas {
+    will-change: transform;
+}
+
+/* Covers the cards so that lines can be hovered; only the lines take the pointer. */
+.mesh-links {
+    position: absolute;
+    overflow: visible;
+    pointer-events: none;
+    z-index: 1;
+}
+
+.mesh-link-line {
+    fill: none;
+    stroke: #64748b;
+    stroke-width: 3;
+    stroke-linecap: round;
+    transition: stroke 0.3s, stroke-width 0.15s;
+}
+
+/* Signal steps as on the wiring cards' bars (getRssiIcon). */
+.mesh-link.q-excellent .mesh-link-line { stroke: #10b981; }
+.mesh-link.q-good .mesh-link-line { stroke: #84cc16; }
+.mesh-link.q-fair .mesh-link-line { stroke: #f59e0b; }
+.mesh-link.q-poor .mesh-link-line { stroke: #ef4444; }
+
+.mesh-link-uplink .mesh-link-line {
+    stroke-width: 4;
+}
+
+/* Battery remotes reach their gateway over ESP-NOW. */
+.mesh-link-espnow .mesh-link-line {
+    stroke-dasharray: 9 7;
+}
+
+.mesh-link-inferred .mesh-link-line {
+    stroke-dasharray: 3 7;
+    opacity: 0.8;
+}
+
+.mesh-link-group .mesh-link-line {
+    stroke: var(--text-muted);
+    stroke-width: 1.5;
+    stroke-dasharray: 2 6;
+    opacity: 0.6;
+}
+
+.mesh-link.mesh-link-offline .mesh-link-line {
+    stroke: #64748b;
+    stroke-dasharray: 2 7;
+    opacity: 0.7;
+}
+
+.mesh-link-hit {
+    fill: none;
+    stroke: transparent;
+    stroke-width: 16;
+    pointer-events: stroke;
+    cursor: pointer;
+}
+
+.mesh-link:hover .mesh-link-line {
+    stroke-width: 5;
+}
+
+.mesh-link-label {
+    font: 600 11px 'Inter', sans-serif;
+    fill: var(--text-secondary);
+    text-anchor: middle;
+    dominant-baseline: middle;
+    paint-order: stroke;
+    stroke: var(--bg-primary);
+    stroke-width: 4px;
+    stroke-linejoin: round;
+    pointer-events: none;
+}
+
+#canvas-wrapper.zoomed-out .mesh-link-label {
+    display: none;
+}
+
+/* The way a button press travels: up to the root, which sends it down to the relay. */
+.mesh-route {
+    fill: none;
+    stroke: var(--primary-light);
+    stroke-width: 5;
+    stroke-linecap: round;
+    stroke-dasharray: 2 12;
+    animation: mesh-route-up 0.9s linear infinite;
+}
+
+.mesh-route-down {
+    animation-name: mesh-route-down;
+}
+
+@keyframes mesh-route-up {
+    to { stroke-dashoffset: -14; }
+}
+
+@keyframes mesh-route-down {
+    to { stroke-dashoffset: 14; }
+}
+
+/* Width and height match NODE_W/NODE_H and ROUTER_W/ROUTER_H in rcm-mesh.js. */
+.mesh-node {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 216px;
+    height: 62px;
+    padding: 0.45rem 0.7rem;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 0.3rem;
+    border-radius: 12px;
+    border: 1px solid var(--border-color);
+    border-left: 4px solid var(--primary-color);
+    background: linear-gradient(135deg, var(--bg-secondary) 0%, var(--bg-tertiary) 100%);
+    box-shadow: 0 8px 18px -8px rgb(0 0 0 / 0.5);
+    color: var(--text-primary);
+    cursor: pointer;
+    z-index: 2;
+    outline: none;
+    transition: opacity 0.2s, box-shadow 0.2s, border-color 0.2s;
+}
+
+.mesh-node:focus-visible {
+    box-shadow: 0 0 0 3px var(--primary-color), 0 8px 18px -8px rgb(0 0 0 / 0.5);
+}
+
+.mesh-node [hidden] {
+    display: none !important;
+}
+
+.mesh-type-relay8,
+.mesh-type-relay16 {
+    border-left-color: var(--secondary-color);
+}
+
+.mesh-type-presence {
+    border-left-color: #34d399;
+}
+
+.mesh-type-remote {
+    border-left-color: #38bdf8;
+}
+
+/* The root: the same green accent and glow as on the wiring cards. */
+.mesh-node.mesh-root {
+    border-color: rgba(16, 185, 129, 0.55);
+    border-left-color: var(--success-color);
+    background:
+        linear-gradient(135deg, rgba(16, 185, 129, 0.16) 0%, rgba(16, 185, 129, 0.03) 100%),
+        linear-gradient(135deg, var(--bg-secondary) 0%, var(--bg-tertiary) 100%);
+    box-shadow: 0 0 22px 2px rgba(16, 185, 129, 0.45), 0 8px 18px -8px rgb(0 0 0 / 0.5);
+}
+
+.mesh-root .mesh-node-name {
+    color: #6ee7b7;
+}
+
+.mesh-node.mesh-offline {
+    opacity: 0.55;
+    border-style: dashed;
+}
+
+.mesh-node.mesh-router,
+.mesh-node.mesh-group {
+    width: 164px;
+    height: 40px;
+    padding: 0 0.9rem;
+    align-items: center;
+    border-radius: 999px;
+    border-left-width: 1px;
+    font-size: 0.85rem;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.mesh-node.mesh-router {
+    border-color: transparent;
+    background: linear-gradient(135deg, var(--primary-color) 0%, var(--primary-dark) 100%);
+    color: white;
+}
+
+.mesh-node.mesh-group {
+    width: 204px;
+    border: 1px dashed var(--border-color);
+    background: var(--toolbar-group-bg);
+    color: var(--text-muted);
+    font-size: 0.75rem;
+    font-weight: 600;
+}
+
+.mesh-node.mesh-ghost {
+    border: 1px dashed var(--text-muted);
+    background: rgba(15, 23, 42, 0.35);
+    color: var(--text-muted);
+}
+
+.status-indicator.status-unknown {
+    background-color: #64748b;
+}
+
+.mesh-node-title {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+}
+
+.mesh-node-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.85rem;
+    font-weight: 600;
+}
+
+.mesh-node-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    overflow: hidden;
+    white-space: nowrap;
+    color: var(--text-muted);
+    font-size: 0.7rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.mesh-badge {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    height: 17px;
+    padding: 0 0.35rem;
+    border: 1px solid var(--border-color);
+    border-radius: 5px;
+    background: rgba(148, 163, 184, 0.1);
+    color: var(--text-secondary);
+    font-size: 0.65rem;
+    font-weight: 600;
+}
+
+.mesh-badge-gateway {
+    border-color: rgba(56, 189, 248, 0.35);
+    background: rgba(14, 165, 233, 0.12);
+    color: #7dd3fc;
+}
+
+/* At the end of the name's line. */
+.mesh-node-title .mesh-badge-gateway {
+    margin-left: auto;
+}
+
+.q-excellent:not(.mesh-link) { color: #34d399; }
+.q-good:not(.mesh-link) { color: #a3e635; }
+.q-fair:not(.mesh-link) { color: #fbbf24; }
+.q-poor:not(.mesh-link) { color: #f87171; }
+
+/* A selection lights its way to the router, everything below it and its button routes. */
+#mesh-canvas.mesh-has-selection .mesh-node:not(.mesh-lit) {
+    opacity: 0.22;
+}
+
+#mesh-canvas.mesh-has-selection .mesh-link:not(.mesh-lit),
+#mesh-canvas.mesh-has-selection .mesh-link-label:not(.mesh-lit) {
+    opacity: 0.12;
+}
+
+.mesh-node.mesh-selected {
+    z-index: 3;
+    box-shadow: 0 0 0 3px var(--primary-light), 0 12px 28px -10px rgb(0 0 0 / 0.6);
+}
+
+.mesh-node.mesh-root.mesh-selected {
+    box-shadow: 0 0 0 3px var(--primary-light), 0 0 22px 2px rgba(16, 185, 129, 0.45);
+}
+
+.mesh-node.mesh-route-end {
+    box-shadow: 0 0 0 2px var(--primary-light), 0 8px 18px -8px rgb(0 0 0 / 0.5);
+}
+
+.mesh-node.mesh-dragging {
+    z-index: 4;
+    cursor: grabbing;
+    box-shadow: 0 18px 36px -10px rgb(0 0 0 / 0.65);
+}
+
+.mesh-tooltip {
+    position: absolute;
+    z-index: 60;
+    padding: 0.45rem 0.65rem;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--bg-secondary); /* opaque: cards must not show through */
+    box-shadow: var(--shadow-xl);
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+.mesh-tooltip-title {
+    color: var(--text-primary);
+    font-weight: 600;
+}
+
+.mesh-details {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    bottom: 12px;
+    z-index: 50;
+    width: 360px;
+    max-width: calc(100% - 24px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0.85rem 1rem 1.25rem;
+    border: 1px solid var(--border-color);
+    border-radius: 14px;
+    background: linear-gradient(135deg, var(--bg-secondary) 0%, var(--bg-tertiary) 100%);
+    box-shadow: 0 20px 40px -12px rgb(0 0 0 / 0.55);
+    color: var(--text-primary);
+    font-size: 0.82rem;
+}
+
+.mesh-details-head,
+.mesh-selected-head {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.mesh-details-head {
+    justify-content: space-between;
+    margin-bottom: 0.5rem;
+}
+
+.mesh-details-head h2 {
+    font-size: 1.05rem;
+}
+
+.mesh-details-close {
+    flex-shrink: 0;
+    width: 28px;
+    height: 28px;
+    border: none;
+    border-radius: 6px;
+    background: rgba(148, 163, 184, 0.12);
+    color: var(--text-secondary);
+    font-size: 1.1rem;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.mesh-details-close:hover {
+    background: rgba(148, 163, 184, 0.25);
+    color: var(--text-primary);
+}
+
+.mesh-section {
+    padding: 0.75rem 0;
+    border-top: 1px solid var(--border-color);
+}
+
+.mesh-section h3 {
+    margin-bottom: 0.5rem;
+    color: var(--text-muted);
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+.mesh-selected-head {
+    margin-bottom: 0.6rem;
+}
+
+.mesh-selected-head h3 {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    overflow-wrap: anywhere;
+    color: var(--text-primary);
+    font-size: 1rem;
+    letter-spacing: 0;
+    text-transform: none;
+}
+
+#mesh-selected h4 {
+    margin: 0.8rem 0 0.35rem;
+    color: var(--text-muted);
+    font-size: 0.75rem;
+}
+
+.mesh-facts {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 0.3rem 0.75rem;
+}
+
+.mesh-facts dt {
+    color: var(--text-muted);
+}
+
+.mesh-facts dd {
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+}
+
+.mesh-node-link {
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--primary-light);
+    font: inherit;
+    text-align: left;
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+    cursor: pointer;
+}
+
+.mesh-status-online { color: #6ee7b7; }
+.mesh-status-outdated { color: #fcd34d; }
+.mesh-status-offline { color: #fca5a5; }
+
+.mesh-ok {
+    color: #6ee7b7;
+}
+
+.mesh-empty,
+.mesh-about {
+    margin-bottom: 0.6rem;
+    color: var(--text-muted);
+    line-height: 1.45;
+}
+
+.mesh-warnings,
+.mesh-routes {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    list-style: none;
+}
+
+.mesh-routes {
+    gap: 0.25rem;
+}
+
+.mesh-warning {
+    padding: 0.5rem 0.6rem;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-left-width: 3px;
+    border-radius: 8px;
+    background: rgba(148, 163, 184, 0.06);
+}
+
+.mesh-warning-error {
+    border-color: rgba(239, 68, 68, 0.5);
+    background: rgba(239, 68, 68, 0.1);
+}
+
+.mesh-warning-warn {
+    border-color: rgba(245, 158, 11, 0.5);
+    background: rgba(245, 158, 11, 0.08);
+}
+
+.mesh-warning-title {
+    font-weight: 600;
+}
+
+.mesh-warning-note {
+    margin-top: 0.25rem;
+    color: var(--text-muted);
+    font-size: 0.75rem;
+    line-height: 1.4;
+}
+
+.mesh-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    margin-top: 0.4rem;
+}
+
+.mesh-chip {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.35rem;
+    max-width: 100%;
+    padding: 0.2rem 0.55rem;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    background: var(--toolbar-group-bg);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 0.75rem;
+    cursor: pointer;
+}
+
+.mesh-chip:hover {
+    border-color: var(--primary-light);
+}
+
+.mesh-chip-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+}
+
+.mesh-chip-detail {
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
+.mesh-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: 0.9rem;
+}
+
+/* Lower case, so that both fit on one line in the panel. */
+.mesh-actions .modal-btn {
+    padding: 0.55rem 0.75rem;
+    font-size: 0.78rem;
+    letter-spacing: normal;
+    text-transform: none;
+    white-space: nowrap;
+}
+
+.mesh-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+}
+
+.mesh-table th {
+    padding: 0 0.3rem 0.35rem;
+    color: var(--text-muted);
+    font-weight: 600;
+    text-align: right;
+    white-space: nowrap;
+}
+
+.mesh-table th:first-child {
+    text-align: left;
+}
+
+.mesh-table th button {
+    padding: 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+
+.mesh-table td {
+    padding: 0.35rem 0.3rem;
+    border-top: 1px solid var(--border-color);
+    text-align: right;
+    white-space: nowrap;
+}
+
+/* Names wrap between words; only a word too long for the panel is broken. */
+.mesh-table td:first-child {
+    width: 100%;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: break-word;
+}
+
+.mesh-row-name {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-weight: 600;
+}
+
+.mesh-row-name > span:last-child {
+    min-width: 0;
+}
+
+/* Lined up under the name, past the status dot. */
+.mesh-row-about {
+    margin-top: 0.1rem;
+    padding-left: calc(8px + 0.45rem);
+    color: var(--text-muted);
+    font-size: 0.72rem;
+}
+
+.mesh-nowrap {
+    white-space: nowrap;
+}
+
+.mesh-table .status-indicator {
+    width: 8px;
+    height: 8px;
+}
+
+.mesh-row {
+    cursor: pointer;
+}
+
+.mesh-row:hover,
+.mesh-row:focus-visible {
+    outline: none;
+    background: rgba(148, 163, 184, 0.1);
+}
+
+.mesh-row-selected {
+    background: rgba(99, 102, 241, 0.18);
+}
+
+@media (max-width: 768px) {
+    /* The view switch goes under the title when both do not fit. */
+    .header-title {
+        flex-wrap: wrap;
+        justify-content: center;
+        row-gap: 0.75rem;
+    }
+
+    /* A bottom sheet on phones, held to the screen: the taller header there
+       pushes the bottom of the canvas below it. */
+    .mesh-details {
+        position: fixed;
+        top: auto;
+        right: 0;
+        bottom: 0;
+        left: 0;
+        width: auto;
+        max-width: none;
+        max-height: 48vh;
+        border-radius: 16px 16px 0 0;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .mesh-route {
+        animation: none;
+    }
 }

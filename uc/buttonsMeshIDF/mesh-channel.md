@@ -21,7 +21,7 @@ SSID may be hidden.
 | The same, and the router drops the root after a while | That counts only for the node that was dropped, as it may just be too far away. Every node that tries the access point finds out by itself, which took 7 minutes on average in simulated meshes, at most 33. |
 | The broker is away | 3 minutes after the root has lost the broker, the same; the MQTT client may take up to 2 more minutes to notice. With one access point the mesh stays where it is. With two it moves to the other one after half an hour, and back after another half hour. Every further failure in a row doubles the wait for that access point, up to 8 hours, so the moves become rarer. In simulated outages of 3 hours it changed its channel twice on average, at most 7 times, and was online within 6 seconds on average, at most 64, after the broker was back. |
 | Two access points with the router's SSID | The mesh stays with the one it knows, even if that changes its channel. It goes to the other one when its own has been away for a minute, or has led nowhere. |
-| The mesh has split anyway | The smaller part joins the larger one within a few minutes, if one of its nodes hears a node there with a free place (each takes 6). After attempts in vain it waits longer each time, up to 80 minutes. |
+| The mesh has split anyway | The smaller part joins the larger one within a few minutes, if one of its nodes hears a node there with a free place (each takes 6). After attempts in vain it waits longer each time, up to 80 minutes. Until then buttons switch the relays of the other part through the broker, if both roots reach it. |
 
 The times come from tests with a single board and from simulated meshes.
 
@@ -84,6 +84,21 @@ the root when it joins and every 5 minutes. After a change in RCM it can
 therefore take 5 minutes until all nodes have it. If the routes do not fit in a
 copy, the root logs `Too many routes to keep a copy`.
 
+### While the mesh is split
+
+Each part of a split mesh has its own root, which knows only the relays of its
+own part. For a relay it does not know, a root passes the command on to the
+broker as `/relay/cmd/<relay ID>`, the form Turbacz uses, and the root that has
+the relay runs it ([`relay_forward.h`](src/relay_forward.h)). Buttons and blinds
+therefore keep working across the split, as long as both roots reach the broker.
+A command is not retained: one that is lost is not run later.
+
+The other root does not report its relays to this one, so the root assumes the
+state it has set. A button for several outputs there may need one more press
+after they were switched in another way (the app, a button in the other part).
+One output is toggled by its relay and is not affected. The root logs
+`Passed button ... on to relay`.
+
 ## Battery remotes
 
 A remote first uses the channel where its gateway last answered, at first
@@ -108,6 +123,8 @@ mesh is online:
 - Only a root with the new firmware keeps the mesh going while the router is away
   and gives its nodes the routes.
 - An old root cannot send commands to nodes beyond its fifth layer.
+- Only a root with the new firmware passes button commands on to the relays of
+  another mesh. Any node can become root, so update them all.
 
 If all nodes restart at once and the access points are on different channels, two
 meshes may form at first. They join within a few minutes.

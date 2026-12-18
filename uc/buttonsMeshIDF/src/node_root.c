@@ -21,6 +21,7 @@
 
 #include "cJSON.h"
 #include "domator_mesh.h"
+#include "relay_forward.h"
 #include "remote_protocol.h"
 #include "route_cache.h"
 #include "esp_crt_bundle.h"
@@ -208,6 +209,25 @@ static void relay_state_record(uint64_t relay_id, char output, bool on) {
     portENTER_CRITICAL(&relay_states_lock);
     relay_states_set(&relay_states, relay_id, output, on);
     portEXIT_CRITICAL(&relay_states_lock);
+}
+
+/**
+ * @brief Pass a relay command on to the root of the mesh that has the relay.
+ *
+ * For a relay this root has no node for, while another mesh is apart from this
+ * one (relay_forward.h). The broker gets the command in the form Turbacz uses,
+ * and the root that has the relay runs it. Not retained and not queued by
+ * QoS: a command that is late is worse than one that is lost.
+ *
+ * @param level '0' or '1' to set the output, 0 to toggle it.
+ * @return true if the broker was handed the command.
+ */
+static bool forward_relay_command(uint64_t relay_id, char output, char level) {
+    char topic[RELAY_FORWARD_TOPIC_SIZE], payload[2];
+    int len = relay_forward_message(topic, payload, relay_id, output, level);
+    esp_mqtt_client_handle_t client = g_mqtt_client;
+    return len && client && g_mqtt_connected &&
+           esp_mqtt_client_publish(client, topic, payload, len, 0, 0) >= 0;
 }
 
 /** @brief Ask a relay to report every output with MSG_TYPE_RELAY_STATE. */
@@ -624,8 +644,16 @@ static void route_blind_press(uint64_t from_id, char button,
 
     mesh_addr_t dest = {0};
     if (!registry_find(relay_id, &dest)) {
-        ESP_LOGW(TAG, "route_blind_press: relay %" PRIu64 " not in registry",
-                 relay_id);
+        // A toggle, like for a relay of this mesh.
+        if (forward_relay_command(relay_id, output_to_toggle, 0))
+            ESP_LOGI(TAG,
+                     "Blind %s-press: relay %" PRIu64
+                     " is not in this mesh, passed output '%c' on",
+                     is_long_press ? "long" : "short", relay_id,
+                     output_to_toggle);
+        else
+            ESP_LOGW(TAG, "route_blind_press: relay %" PRIu64 " not in registry",
+                     relay_id);
         return;
     }
 
@@ -747,6 +775,19 @@ static void route_button_to_relays(uint64_t from_id, char button, int state) {
                      "Routed button '%c' of type %d from %" PRIu64
                      " to relay command '%s' on device %" PRIu64,
                      button, type, from_id, cmd.data, target->target_node_id);
+        } else if (forward_relay_command(target->target_node_id,
+                                         target->relay_command[0], level)) {
+            // The other root does not report to this one, so the state is
+            // assumed here as well, for the groups it is part of.
+            if (level)
+                relay_state_record(target->target_node_id,
+                                   target->relay_command[0], level == '1');
+            ESP_LOGI(TAG,
+                     "Passed button '%c' of type %d from %" PRIu64
+                     " on to relay '%c' of device %" PRIu64
+                     ", which is not in this mesh",
+                     button, type, from_id, target->relay_command[0],
+                     target->target_node_id);
         } else {
             ESP_LOGW(TAG, "No mesh address found for target device %" PRIu64,
                      target->target_node_id);

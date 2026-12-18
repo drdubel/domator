@@ -88,6 +88,12 @@ Updated Turbacz registers the Beetle with four buttons; map a-d as usual.
 With an older backend, set the device's button count to **4** in RCM after
 its first heartbeat.
 
+The remote cannot tell which gateway hears it, so its status says `parentId`
+0. The root puts in the gateway's device ID (its own when it is the gateway),
+so RCM's mesh view and the Grafana mesh graph show the remote under its
+gateway. With a root on older firmware, Turbacz assumes the only enabled
+gateway.
+
 For OTA, update Turbacz and use its **C6 Remote FW** upload button with
 `.pio/build/esp32c6/firmware.bin`. Provision `ota_url` with the authenticated
 `https://<your-server>/firmware/beetle-esp32c6.bin` endpoint and the matching

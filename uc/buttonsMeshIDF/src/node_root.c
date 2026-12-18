@@ -165,6 +165,32 @@ void root_register_remote(uint64_t device_id, mesh_addr_t* gateway) {
              MAC2STR(gateway->addr));
 }
 
+/**
+ * @brief The gateway that forwarded a packet of remote @p id from mesh
+ *        address @p from: a switch, or this root itself.
+ * @return Its device ID, or 0 if @p id is no remote or the gateway is unknown.
+ */
+static uint64_t registry_gateway(uint64_t id, const mesh_addr_t* from) {
+    bool remote = false;
+    uint64_t gateway = 0;
+    if (xSemaphoreTake(registry_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return 0;
+    for (int i = 0; i < node_count; i++) {
+        const node_registry_entry_t* node = &node_registry[i];
+        // Remotes are registered at the address of their gateway too.
+        if (node->device_id == id)
+            remote = node->node_type[0] == REMOTE_DEVICE_TYPE;
+        else if (node->node_type[0] != REMOTE_DEVICE_TYPE &&
+                 !memcmp(node->mesh_addr.addr, from->addr, 6))
+            gateway = node->device_id;
+    }
+    xSemaphoreGive(registry_mutex);
+    uint8_t self[6];
+    if (remote && !gateway && esp_wifi_get_mac(WIFI_IF_STA, self) == ESP_OK &&
+        !memcmp(self, from->addr, 6))
+        gateway = g_device_id;
+    return remote ? gateway : 0;
+}
+
 static bool send_remote_or_mesh(mesh_app_msg_t* msg, tx_priority_t prio,
                                  mesh_addr_t* dest) {
     if (msg->msg_type == MSG_TYPE_ESPNOW && remote_gateway_enabled()) {
@@ -450,6 +476,15 @@ void root_handle_mesh_message(mesh_addr_t* from, mesh_app_msg_t* msg) {
                 registry_update(msg->src_id, from,
                                 (char[]){DEVICE_TYPE_RELAY, 0});
                 if (!known) request_relay_sync(msg->src_id, from);
+            }
+            if (g_mqtt_connected && strstr(msg->data, "\"type\":\"remote\"")) {
+                // Turbacz draws a remote under the gateway that heard it.
+                uint64_t gateway = registry_gateway(msg->src_id, from);
+                size_t len = gateway ? remote_status_parent(msg->data,
+                                           msg->data_len, sizeof(msg->data),
+                                           gateway)
+                                     : 0;
+                if (len) msg->data_len = len;
             }
             if (g_mqtt_connected) {
                 char topic[64];

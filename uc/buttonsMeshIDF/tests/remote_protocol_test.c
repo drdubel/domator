@@ -56,5 +56,25 @@ int main(void) {
     }
     remote_sweep_done(&sweep, now, 1);
     assert(remote_sweep_due(&sweep, now, 0));
+
+    // The root names the gateway that forwarded a remote's status.
+    char status[64] = "{\"deviceId\":7,\"parentId\":0,\"type\":\"remote\"}";
+    size_t len = strlen(status);
+    assert(remote_status_parent(status, len, sizeof(status), 123456789012345ULL) == len + 14);
+    assert(!strcmp(status, "{\"deviceId\":7,\"parentId\":123456789012345,\"type\":\"remote\"}"));
+    // A known parent stays.
+    assert(!remote_status_parent(status, strlen(status), sizeof(status), 5));
+    char last[24] = "{\"parentId\":0}";
+    assert(remote_status_parent(last, strlen(last), sizeof(last), 42) == 15);
+    assert(!strcmp(last, "{\"parentId\":42}"));
+    char tight[] = "{\"parentId\":0}";  // no room for a second digit
+    assert(!remote_status_parent(tight, strlen(tight), sizeof(tight), 42));
+    assert(remote_status_parent(tight, strlen(tight), sizeof(tight), 9) == strlen(tight));
+    assert(!strcmp(tight, "{\"parentId\":9}"));
+    char other[32] = "{\"parentId\":07}";
+    assert(!remote_status_parent(other, strlen(other), sizeof(other), 42));
+    char unknown[32] = "{\"parentId\":0}";
+    assert(!remote_status_parent(unknown, strlen(unknown), sizeof(unknown), 0));
+    assert(!strcmp(unknown, "{\"parentId\":0}"));
     return 0;
 }

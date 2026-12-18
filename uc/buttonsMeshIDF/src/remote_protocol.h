@@ -1,6 +1,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define REMOTE_MAGIC 0x44524d31u
 #define REMOTE_VERSION 1
@@ -80,6 +81,28 @@ static inline int remote_sweep_due(const remote_sweep_t* s, int64_t now, int but
 static inline void remote_sweep_done(remote_sweep_t* s, int64_t now, int found) {
     s->failures = found ? 0 : s->failures < REMOTE_SWEEP_DOUBLINGS ? s->failures + 1 : REMOTE_SWEEP_DOUBLINGS;
     s->next = found ? 0 : now + ((int64_t)REMOTE_SWEEP_PAUSE_US << s->failures);
+}
+
+/* A remote cannot tell which gateway hears it, so its status says
+ * "parentId":0 and the root names the gateway that forwarded it. Rewrites the
+ * len-byte text in a buffer of size bytes and returns its new length, or 0
+ * when it has no such field or no room. */
+static inline size_t remote_status_parent(char* json, size_t len, size_t size, uint64_t gateway) {
+    static const char field[] = "\"parentId\":0";
+    const size_t n = sizeof(field) - 1;
+    char digits[20];
+    size_t count = 0;
+    for (uint64_t rest = gateway; rest; rest /= 10) digits[count++] = '0' + rest % 10;
+    for (size_t i = 0; count && i + n < len; i++) {
+        if (memcmp(json + i, field, n) || (json[i + n] != ',' && json[i + n] != '}')) continue;
+        if (len - 1 + count >= size) return 0;
+        char* zero = json + i + n - 1;
+        memmove(zero + count, zero + 1, len - i - n);
+        for (size_t d = 0; d < count; d++) zero[d] = digits[count - 1 - d];
+        json[len - 1 + count] = '\0';
+        return len - 1 + count;
+    }
+    return 0;
 }
 
 typedef struct { uint64_t id; uint32_t session, sequence; } remote_history_t;

@@ -39,6 +39,7 @@
 // Constants for timing, sizes, and limits
 
 #define STATUS_REPORT_INTERVAL_MS 15000
+#define ROUTES_ASK_INTERVAL_MS 300000    // 5 minutes
 #define BUTTON_POLL_INTERVAL_MS 20
 #define BUTTON_DEBOUNCE_MS 50
 #define BUTTON_PRESS_TIME_MS 250
@@ -48,7 +49,6 @@
 #define ROOT_LOSS_RESET_TIMEOUT_MS 300000    // 5 minutes
 #define PEER_HEALTH_CHECK_INTERVAL_MS 30000  // 30 seconds
 #define OTA_COUNTDOWN_MS 5000
-#define OTA_MAX_FAILURES 3
 #define PING_PONG_NUMBER 2
 #define BUTTON_PRESS_OTA_THRESHOLD_MS 4000
 #define BUTTON_PRESS_OTA_INTERVAL_MS 150
@@ -133,6 +133,7 @@
 #define MAX_RELAYS_16 16
 #define NUM_RELAY_BUTTONS 8
 
+#include "mesh_agent.h"
 #include "mesh_protocol.h"
 #include "relay_group.h"
 
@@ -237,6 +238,7 @@ extern uint64_t g_parent_id;
 // MQTT (root only)
 extern esp_mqtt_client_handle_t g_mqtt_client;
 extern volatile bool g_mqtt_connected;
+extern volatile uint32_t g_mqtt_sessions;  // MQTT_EVENT_CONNECTED so far
 
 // Routing configuration (root only)
 extern device_connections_t g_connections[MAX_NODES];
@@ -282,6 +284,89 @@ extern mesh_addr_t g_broadcast_addr;
 /** @brief Initialise WiFi, the ESP-MESH stack, and register all event handlers.
  */
 void mesh_network_init(void);
+
+/** @brief Start the stopped mesh stack on @p channel, see mesh_agent.h. */
+esp_err_t mesh_stack_start(uint8_t channel, const uint8_t bssid[6],
+                           mesh_mode_t mode, int8_t rssi);
+
+/** @brief Accept even weak parents at once if the mesh has been heard with
+ *         @p rssi; 0 to start with strong ones only. */
+esp_err_t mesh_set_parent_limit(int8_t rssi);
+
+/** @brief Router credentials for the mesh stack; @p bssid may be zeros. */
+void mesh_router_config(mesh_router_t* router, const uint8_t bssid[6]);
+
+/** @brief Send this node's device type to the root. */
+void mesh_announce_self(void);
+
+// ====================
+// Function Declarations: mesh_channel.c
+// ====================
+
+/** @brief Start the mesh and the task that keeps it on the right channel. */
+void mesh_channel_start(void);
+
+/** @brief Leave the mesh stack to the caller for good, e.g. for an update. */
+void mesh_channel_stop(void);
+
+/** @brief The channel this node's mesh is on. The radio may be elsewhere for a
+ *         moment while it looks for the router. */
+uint8_t mesh_channel_current(void);
+
+/** @brief Whether this node is in a mesh, with a router or other nodes. */
+bool mesh_channel_working(void);
+
+/** @brief Pass on a MESH_EVENT_*. */
+void mesh_channel_event(int32_t id, const void* data);
+
+/** @brief A node or the root knows a better mesh on @p channel. */
+void mesh_channel_hint(uint8_t channel, bool online);
+
+/** @brief A CONFIG_ROUTER_FAILED message: access points that have led a root
+ *         nowhere, from the root or from a node that has joined it. */
+void mesh_channel_failed(const char* data, size_t len);
+
+/** @brief Root: tell other roots with our mesh ID about this mesh. */
+void mesh_channel_report(void);
+
+/** @brief MQTT topic of these reports. */
+const char* mesh_channel_topic(void);
+
+/** @brief Handle such a report. @return false if it is another topic. */
+bool mesh_channel_rival(const char* topic, int topic_len, const char* data,
+                        int data_len);
+
+// ====================
+// Function Declarations: offline_routes.c
+// ====================
+
+/** @brief Load this node's copy of the button routes from flash. */
+void routes_load(void);
+
+/** @brief Whether this node has a copy of the button routes. */
+bool routes_available(void);
+
+/** @brief Root: fill the routing tables from the copy if they are empty. */
+void routes_apply(void);
+
+/** @brief Root: Turbacz has sent the routing tables. */
+void routes_received(void);
+
+/** @brief This node is not root any more. */
+void routes_released(void);
+
+/** @brief Root: update the copy if the tables have changed. */
+void routes_refresh(void);
+
+/** @brief Root: answer a node's CONFIG_ROUTES_QUERY. */
+void routes_answer(mesh_addr_t* node, const char* data);
+
+/** @brief Ask the root for the routes, unless this node's copy is current. */
+void routes_ask(void);
+
+/** @brief Handle a CONFIG_ROUTES_PART. */
+void routes_collect(const char* data, size_t len);
+
 void mesh_tx_init(void);
 void remote_switch_run(void);
 void remote_switch_led_init(void);
@@ -412,11 +497,22 @@ void root_register_remote(uint64_t device_id, mesh_addr_t* gateway);
 void node_root_start(void);
 bool node_root_ready(void);
 
+/** @brief Write the routing tables in the form of route_cache.h.
+ *  @return Size in bytes, or 0 if there are none or they do not fit. */
+size_t root_pack_routes(uint8_t* buf, size_t size);
+
+/** @brief Fill the routing tables from such a copy, if they are empty. */
+void root_unpack_routes(const uint8_t* buf, size_t len);
+
 /** @brief Initialise and start the MQTT client (root node only). */
 void mqtt_init(void);
 
 /** @brief Stop the MQTT client and release all root-specific resources. */
 void node_root_stop(void);
+
+/** @brief The root has connected to the router again: end the MQTT session, so
+ *         that the next one shows whether this connection reaches the broker. */
+void node_root_renew(void);
 
 /** @brief Build and publish a JSON status report for the root node to MQTT. */
 void root_publish_status(void);
@@ -506,12 +602,16 @@ void relay_handle_command(const char* cmd_data);
  */
 void ota_task(void* arg);
 
-/**
- * @brief Check if OTA has exceeded the maximum failure count and rollback if
- * needed. Called at boot to catch failed OTA attempts that resulted in a reboot
- * loop.
- */
-void ota_check_rollback_on_boot(void);
+/** @brief Call early: count the starts of a new image that has not proved
+ *         itself yet, and go back to the previous one after too many. */
+void firmware_trial_start(void);
+
+/** @brief This image works and stays. */
+void firmware_trial_passed(void);
+
+/** @brief Call regularly: the image passes after two minutes in a working mesh
+ *         and goes back after a quarter of an hour without one. */
+void firmware_trial_check(bool mesh_works);
 
 /**
  * @brief FreeRTOS task: monitors free heap, increments statistics counters

@@ -26,5 +26,35 @@ int main(void) {
     p.sequence = 1; assert(remote_duplicate(&h, &p)); // Late copy of an old event.
     p.session++; assert(!remote_duplicate(&h, &p)); // Reboot resets sequence safely.
     assert(remote_duplicate(&h, &p));
+
+    // A gateway tells its channel in the ACK; older ones do not.
+    p.kind = REMOTE_ACK; p.length = 1; p.payload[0] = 6; assert(remote_packet_shape_valid(&p));
+    assert(remote_ack_channel(&p) == 6);
+    p.payload[0] = 12; assert(!remote_ack_channel(&p));
+    p.payload[0] = 6; p.length = 0; assert(!remote_ack_channel(&p));
+    p.length = 1; p.kind = REMOTE_COMMAND; assert(!remote_ack_channel(&p));
+    // A sweep visits every other channel once, the usual ones first.
+    for (uint8_t current = 0; current <= REMOTE_CHANNELS; current++) {
+        unsigned seen = 0;
+        int steps = current ? REMOTE_CHANNELS - 1 : REMOTE_CHANNELS;
+        for (int i = 0; i < steps; i++) seen |= 1u << remote_sweep_channel(i, current);
+        assert(seen == (((1u << (REMOTE_CHANNELS + 1)) - 2) & ~(1u << current)));
+        assert(remote_sweep_channel(steps, current) == 0);
+    }
+    assert(remote_sweep_channel(0, 11) == 1 && remote_sweep_channel(1, 11) == 6 && remote_sweep_channel(1, 6) == 11);
+    // Heartbeats back off from 2 to 32 minutes, presses always search.
+    remote_sweep_t sweep = {0};
+    int64_t now = 5;
+    assert(remote_sweep_due(&sweep, now, 0));
+    for (int minutes = 2, round = 0; round < 8; round++) {
+        remote_sweep_done(&sweep, now, 0);
+        assert(!remote_sweep_due(&sweep, now + minutes * 60000000LL - 1, 0));
+        assert(remote_sweep_due(&sweep, now, 1));
+        now += minutes * 60000000LL;
+        assert(remote_sweep_due(&sweep, now, 0));
+        if (minutes < 32) minutes *= 2;
+    }
+    remote_sweep_done(&sweep, now, 1);
+    assert(remote_sweep_due(&sweep, now, 0));
     return 0;
 }

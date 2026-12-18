@@ -35,6 +35,7 @@ static QueueHandle_t now_rx;
 static QueueHandle_t mesh_down;
 static TaskHandle_t gateway_task_handle;
 static uint32_t command_session, command_sequence;
+static uint32_t now_sends;
 
 typedef struct {
     uint8_t mac[6];
@@ -124,7 +125,9 @@ static bool send_now(const uint8_t* mac, remote_packet_t* p) {
         if (esp_now_add_peer(&peer) != ESP_OK) return false;
     }
     sign_packet(p);
-    return esp_now_send(mac, (uint8_t*)p, sizeof(*p)) == ESP_OK;
+    if (esp_now_send(mac, (uint8_t*)p, sizeof(*p)) != ESP_OK) return false;
+    now_sends++;
+    return true;
 }
 
 static bool queue_packet(mesh_addr_t* dest, remote_packet_t* p) {
@@ -163,7 +166,13 @@ static void gateway_task(void* unused) {
                 peer->pending = true;
             }
             if (peer->pending) send_now(peer->mac, &peer->command);
-            if (down.kind == REMOTE_ACK) send_now(peer->mac, &down);
+            if (down.kind == REMOTE_ACK) {
+                // Frames also get through on a neighbouring channel, so a
+                // remote that has searched for this gateway needs to know.
+                down.payload[0] = mesh_channel_current();
+                down.length = 1;
+                send_now(peer->mac, &down);
+            }
         }
         bool received = xQueueReceive(now_rx, &rx, pdMS_TO_TICKS(2)) == pdTRUE;
         xSemaphoreGive(gateway_lock);
@@ -366,6 +375,10 @@ static REMOTE_RETAIN int8_t remote_rssi;
 static REMOTE_RETAIN remote_button_t buttons[NUM_BUTTONS];
 static REMOTE_RETAIN int64_t next_status, boot_time;
 static REMOTE_RETAIN uint32_t button_count;
+static REMOTE_RETAIN uint8_t remote_channel;  // where the gateway last answered
+static REMOTE_RETAIN remote_sweep_t remote_sweep;
+static volatile esp_now_send_status_t sent_status;
+static volatile uint32_t sent_reports;  // of the radio about now_sends frames
 static bool radio_running, radio_initialized;
 static bool ping_pending;
 static uint16_t pending_ping;
@@ -409,6 +422,47 @@ static void remote_radio_init(void) {
     radio_initialized = true;
 }
 
+/* The gateway's radio acknowledges a frame even if the mesh behind it is down. */
+static void remote_sent(const uint8_t* mac, esp_now_send_status_t status) {
+    sent_status = status;
+    sent_reports++;
+}
+
+static esp_err_t remote_radio_start(void) {
+    remote_radio_init();
+    esp_err_t err = esp_wifi_start();
+    if (err != ESP_OK) return err;
+    radio_running = true;
+    ESP_ERROR_CHECK(esp_wifi_set_channel(remote_channel, WIFI_SECOND_CHAN_NONE));
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    now_sends = sent_reports = 0;
+    ESP_ERROR_CHECK(start_now());
+    ESP_ERROR_CHECK(esp_now_register_send_cb(remote_sent));
+    return ESP_OK;
+}
+
+/** The provisioned channel is only where the search starts for the first time. */
+static void remote_channel_load(void) {
+    nvs_handle_t h;
+    remote_channel = credentials_get()->remote_channel;
+    if (nvs_open("domator", NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t stored = 0;
+    if (nvs_get_u8(h, "now_channel", &stored) == ESP_OK && stored >= 1 && stored <= REMOTE_CHANNELS)
+        remote_channel = stored;
+    nvs_close(h);
+}
+
+static void remote_channel_set(uint8_t channel) {
+    ESP_ERROR_CHECK(esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE));
+    if (channel == remote_channel) return;
+    ESP_LOGW(TAG, "Gateway is on channel %d now, was on %d", channel, remote_channel);
+    remote_channel = channel;
+    nvs_handle_t h;
+    if (nvs_open("domator", NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_u8(h, "now_channel", channel) == ESP_OK) nvs_commit(h);
+    nvs_close(h);
+}
+
 static void handle_remote_command(remote_packet_t* p) {
     if (p->kind != REMOTE_COMMAND || !p->length) return;
     bool fresh = p->session != last_command_session || p->sequence > last_command_sequence;
@@ -427,28 +481,18 @@ static void handle_remote_command(remote_packet_t* p) {
     send_now(gateway_mac, p);
 }
 
-static bool remote_send(char type, const void* data, size_t len) {
-    if (len + 1 > REMOTE_PAYLOAD_SIZE) return false;
-    remote_radio_init();
-    if (!radio_running) {
-        if (esp_wifi_start() != ESP_OK) return false;
-        radio_running = true;
-        ESP_ERROR_CHECK(esp_wifi_set_channel(credentials_get()->remote_channel,
-                                             WIFI_SECOND_CHAN_NONE));
-        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-        ESP_ERROR_CHECK(start_now());
-    }
-    remote_packet_t packet = {
-        .magic = REMOTE_MAGIC, .version = REMOTE_VERSION, .kind = REMOTE_UPLINK,
-        .device_id = g_device_id, .session = remote_session,
-        .sequence = ++remote_sequence, .length = len + 1,
-    };
-    packet.payload[0] = type;
-    memcpy(packet.payload + 1, data, len);
-    remote_led_set(true);
-    int64_t started = esp_timer_get_time();
-    for (int attempt = 0; attempt < REMOTE_ATTEMPTS; attempt++) {
-        if (!send_now(gateway_mac, &packet)) continue;
+typedef enum { GATEWAY_SILENT, GATEWAY_HEARD, GATEWAY_ANSWERED } gateway_result_t;
+
+/** Send on the radio's channel and wait for the root's answer. GATEWAY_HEARD:
+ * only the gateway's radio has acknowledged; its mesh has no root right now.
+ * When searching, try once and leave as soon as the radio says nobody is here;
+ * otherwise space the retries, the gateway may be off its channel briefly.
+ * An answer also names the channel, unless the gateway's firmware is older. */
+static gateway_result_t remote_exchange(remote_packet_t* packet, bool searching) {
+    int attempts = searching ? 1 : REMOTE_ATTEMPTS;
+    gateway_result_t result = GATEWAY_SILENT;
+    for (int attempt = 0; attempt < attempts; attempt++) {
+        if (!send_now(gateway_mac, packet)) continue;
         int64_t deadline = esp_timer_get_time() + REMOTE_ACK_WAIT_MS * 1000;
         while (esp_timer_get_time() < deadline) {
             // Commit inputs into a separate FIFO while waiting for this ACK.
@@ -459,24 +503,72 @@ static bool remote_send(char type, const void* data, size_t len) {
             int wait_ms = (wait_us > 0 ? wait_us : 1) / 1000 + 1;
             if (wait_ms > 5) wait_ms = 5;
             TickType_t wait_ticks = pdMS_TO_TICKS(wait_ms);
-            if (xQueueReceive(now_rx, &rx, wait_ticks) != pdTRUE) continue;
+            bool received = xQueueReceive(now_rx, &rx, wait_ticks) == pdTRUE;
+            bool reported = sent_reports == now_sends;
+            if (reported && sent_status == ESP_NOW_SEND_SUCCESS) result = GATEWAY_HEARD;
+            if (!received) {
+                if (searching && reported && sent_status != ESP_NOW_SEND_SUCCESS) break;
+                continue;
+            }
             if (memcmp(rx.mac, gateway_mac, 6) || !authentic(&rx.packet) ||
                 rx.packet.device_id != g_device_id) continue;
             remote_rssi = rx.rssi;
             if (rx.packet.kind == REMOTE_COMMAND) handle_remote_command(&rx.packet);
-            if (rx.packet.kind == REMOTE_ACK && rx.packet.session == packet.session &&
-                rx.packet.sequence == packet.sequence) {
-                g_stats.mesh_send_success++;
-                remote_led_set(false);
-                if (remote_diagnostics && type == MSG_TYPE_BUTTON)
-                    ESP_LOGW(TAG, "Button %.*s acknowledged, seq=%lu, radio=%lld ms", (int)len,
-                        (const char*)data, (unsigned long)packet.sequence,
-                        (long long)((esp_timer_get_time() - started) / 1000));
-                return true;
+            if (rx.packet.kind == REMOTE_ACK && rx.packet.session == packet->session &&
+                rx.packet.sequence == packet->sequence) {
+                uint8_t channel = remote_ack_channel(&rx.packet);
+                wifi_second_chan_t second;
+                if (!channel) esp_wifi_get_channel(&channel, &second);
+                if (channel) remote_channel_set(channel);
+                return GATEWAY_ANSWERED;
             }
         }
     }
+    return result;
+}
+
+/** The gateway's radio is silent: look for it on the other channels, since the
+ * mesh follows its router. Repeating the packet cannot switch anything twice. */
+static gateway_result_t remote_find_gateway(remote_packet_t* packet) {
+    uint8_t before = remote_channel, channel;
+    gateway_result_t result = GATEWAY_SILENT;
+    for (int step = 0; result == GATEWAY_SILENT && (channel = remote_sweep_channel(step, before)); step++) {
+        ESP_ERROR_CHECK(esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE));
+        result = remote_exchange(packet, true);
+        if (result == GATEWAY_HEARD) remote_channel_set(channel);  // an answer has done that
+    }
+    if (result == GATEWAY_SILENT) ESP_ERROR_CHECK(esp_wifi_set_channel(before, WIFI_SECOND_CHAN_NONE));
+    return result;
+}
+
+static bool remote_send(char type, const void* data, size_t len) {
+    if (len + 1 > REMOTE_PAYLOAD_SIZE) return false;
+    if (!radio_running && remote_radio_start() != ESP_OK) return false;
+    remote_packet_t packet = {
+        .magic = REMOTE_MAGIC, .version = REMOTE_VERSION, .kind = REMOTE_UPLINK,
+        .device_id = g_device_id, .session = remote_session,
+        .sequence = ++remote_sequence, .length = len + 1,
+    };
+    packet.payload[0] = type;
+    memcpy(packet.payload + 1, data, len);
+    remote_led_set(true);
+    int64_t started = esp_timer_get_time();
+    gateway_result_t result = remote_exchange(&packet, false);
+    bool search = result == GATEWAY_SILENT &&
+        remote_sweep_due(&remote_sweep, remote_time(), type == MSG_TYPE_BUTTON);
+    if (search) result = remote_find_gateway(&packet);
+    if (search || result != GATEWAY_SILENT)
+        remote_sweep_done(&remote_sweep, remote_time(), result != GATEWAY_SILENT);
     remote_led_set(false);
+    if (result == GATEWAY_ANSWERED) {
+        firmware_trial_passed();
+        g_stats.mesh_send_success++;
+        if (remote_diagnostics && type == MSG_TYPE_BUTTON)
+            ESP_LOGW(TAG, "Button %.*s acknowledged, seq=%lu, radio=%lld ms", (int)len,
+                (const char*)data, (unsigned long)packet.sequence,
+                (long long)((esp_timer_get_time() - started) / 1000));
+        return true;
+    }
     g_stats.mesh_send_failed++;
     ESP_LOGW(TAG, "No root acknowledgment for remote event %lu", (unsigned long)packet.sequence);
     if (type == MSG_TYPE_BUTTON)
@@ -595,13 +687,14 @@ void remote_switch_run(void) {
         remote_rssi = 0;
         next_status = 0;
         boot_time = remote_time();
+        remote_sweep = (remote_sweep_t){0};
+        remote_channel_load();
     }
 #ifdef CONFIG_IDF_TARGET_ESP32C6
     // Allow enumeration after power-on/reset. Normal battery deep-sleep
     // wakes do not pay this delay unless a USB host is actually connected.
     int64_t usb_awake_until = resume ? 0 : esp_timer_get_time() + BATTERY_USB_GRACE_US;
 #endif
-    ota_check_rollback_on_boot();
     remote_switch_led_init();
     button_edges = xQueueCreate(64, sizeof(button_edge_t));
     button_tx = xQueueCreate(64, sizeof(button_tx_t));
@@ -625,12 +718,7 @@ void remote_switch_run(void) {
         observe_button(i, gpio_get_level(g_button_pins[i]), remote_time());
     // Start RF before drawing a new session: esp_random then has RF entropy.
     if (!resume) {
-        remote_radio_init();
-        ESP_ERROR_CHECK(esp_wifi_start());
-        radio_running = true;
-        ESP_ERROR_CHECK(esp_wifi_set_channel(credentials_get()->remote_channel, WIFI_SECOND_CHAN_NONE));
-        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-        ESP_ERROR_CHECK(start_now());
+        ESP_ERROR_CHECK(remote_radio_start());
         do { remote_session = esp_random(); } while (!remote_session);
     }
     while (true) {

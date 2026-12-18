@@ -49,7 +49,7 @@ typedef struct {
     char switch_role[16];   // empty/normal, remote or presence; set at provisioning
     char gateway_mac[18];   // gateway STA MAC for remote switches
     char remote_key[65];    // 32-byte shared HMAC key, hex encoded
-    uint8_t remote_channel; // actual mesh radio channel, 1..13
+    uint8_t remote_channel; // where a remote first looks for its gateway, 1..13
 } domator_credentials_t;
 
 /**

@@ -15,6 +15,8 @@ idf_component_register(
         "credentials.c"
         "remote_switch.c"
         "mesh_init.c"
+        "mesh_channel.c"
+        "offline_routes.c"
         "node_switch.c"
         "mesh_comm.c"
         "node_root.c"

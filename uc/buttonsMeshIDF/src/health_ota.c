@@ -35,7 +35,6 @@ static const char* TAG = "HEALTH_OTA";
 #define WIFI_MAX_RETRIES 5
 
 #define NVS_OTA_NAMESPACE "ota_state"
-#define NVS_OTA_FAIL_KEY "fail_count"
 
 static EventGroupHandle_t s_wifi_event_group = NULL;
 static int s_retry_count = 0;
@@ -79,61 +78,90 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 }
 
 // ====================
-// OTA Failure Counter (NVS-persisted)
+// New Firmware on Trial
 // ====================
 
-/**
- * @brief Read the OTA failure counter from NVS.
- * @return Current failure count, or 0 if not set.
+/*
+ * A new image goes back to the previous one if it keeps restarting or does not
+ * get into a working mesh. The bootloaders in use would start it for ever. A
+ * failed download is no reason to go back: it says nothing about this image.
  */
-static uint8_t ota_get_fail_count(void) {
-    nvs_handle_t handle;
-    uint8_t count = 0;
-    esp_err_t err = nvs_open(NVS_OTA_NAMESPACE, NVS_READONLY, &handle);
-    if (err == ESP_OK) {
-        err = nvs_get_u8(handle, NVS_OTA_FAIL_KEY, &count);
-        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
-            ESP_LOGW(TAG, "ota_get_fail_count: nvs_get_u8 error %s",
-                     esp_err_to_name(err));
-        }
-        nvs_close(handle);
-    } else if (err != ESP_ERR_NVS_NOT_FOUND) {
-        ESP_LOGW(TAG, "ota_get_fail_count: nvs_open error %s",
-                 esp_err_to_name(err));
-    }
-    return count;
-}
+#define TRIAL_STARTS 5
+#define TRIAL_MS 900000  // at a stretch without a working mesh
+#define PROOF_MS 120000  // at a stretch in one
+#define NVS_TRIAL_KEY "trial"
 
-/**
- * @brief Write the OTA failure counter to NVS.
- * @param count New failure count value.
- */
-static void ota_set_fail_count(uint8_t count) {
+static struct {
+    uint8_t image[8];  // start of the SHA-256 of the image this is about
+    uint8_t starts;
+    uint8_t proven;
+} s_trial;
+
+static void trial_save(void) {
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NVS_OTA_NAMESPACE, NVS_READWRITE, &handle);
     if (err == ESP_OK) {
-        err = nvs_set_u8(handle, NVS_OTA_FAIL_KEY, count);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "ota_set_fail_count: nvs_set_u8 error %s",
-                     esp_err_to_name(err));
-        } else {
-            err = nvs_commit(handle);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "ota_set_fail_count: nvs_commit error %s",
-                         esp_err_to_name(err));
-            }
-        }
+        err = nvs_set_blob(handle, NVS_TRIAL_KEY, &s_trial, sizeof(s_trial));
+        if (err == ESP_OK) err = nvs_commit(handle);
         nvs_close(handle);
-    } else {
-        ESP_LOGE(TAG, "ota_set_fail_count: nvs_open error %s",
-                 esp_err_to_name(err));
     }
+    if (err != ESP_OK) ESP_LOGE(TAG, "Cannot store the trial: %s", esp_err_to_name(err));
 }
 
-/**
- * @brief Reset the OTA failure counter to zero (called after successful OTA).
- */
-static void ota_reset_fail_count(void) { ota_set_fail_count(0); }
+void firmware_trial_start(void) {
+    nvs_handle_t handle;
+    size_t size = sizeof(s_trial);
+    if (nvs_open(NVS_OTA_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+        nvs_get_blob(handle, NVS_TRIAL_KEY, &s_trial, &size);
+        nvs_close(handle);
+    }
+    const uint8_t* image = esp_app_get_description()->app_elf_sha256;
+    if (size != sizeof(s_trial) || memcmp(s_trial.image, image, sizeof(s_trial.image))) {
+        memset(&s_trial, 0, sizeof(s_trial));
+        memcpy(s_trial.image, image, sizeof(s_trial.image));
+    }
+    // Battery remotes start anew from every deep sleep.
+    if (s_trial.proven || esp_reset_reason() == ESP_RST_DEEPSLEEP) return;
+    if (s_trial.starts < TRIAL_STARTS) {
+        s_trial.starts++;
+        trial_save();
+        ESP_LOGI(TAG, "New firmware on trial, start %d of %d", s_trial.starts, TRIAL_STARTS);
+        return;
+    }
+    ESP_LOGE(TAG, "The new firmware does not work here, going back to the previous one");
+    s_trial.starts = 0;  // if it is installed again, it gets another chance
+    trial_save();
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+    ESP_LOGW(TAG, "There is no previous firmware");
+    firmware_trial_passed();
+}
+
+void firmware_trial_passed(void) {
+    if (s_trial.proven) return;
+    s_trial.proven = true;
+    trial_save();
+    ESP_LOGI(TAG, "The new firmware works");
+}
+
+void firmware_trial_check(bool mesh_works) {
+    static bool worked;
+    static int64_t since;  // the start, or when that changed
+    if (s_trial.proven) return;
+    int64_t now = esp_timer_get_time() / 1000;
+    if (mesh_works != worked) {
+        worked = mesh_works;
+        since = now;
+    }
+    if (now - since < (worked ? PROOF_MS : TRIAL_MS)) return;
+    if (worked) {
+        firmware_trial_passed();
+        return;
+    }
+    ESP_LOGE(TAG, "No working mesh in %d minutes with the new firmware", TRIAL_MS / 60000);
+    s_trial.starts = TRIAL_STARTS;  // the next start goes back
+    trial_save();
+    esp_restart();
+}
 
 // ====================
 // Mesh Teardown and OTA
@@ -175,6 +203,7 @@ esp_err_t mesh_disconnect_and_ota() {
 
     ESP_LOGI(TAG, "Stopping mesh...");
     g_ota_in_progress = true;
+    mesh_channel_stop();
 
     if (g_is_root) node_root_stop();
 
@@ -301,27 +330,10 @@ esp_err_t mesh_disconnect_and_ota() {
 
     ret = esp_https_ota(&ota_cfg);
     if (ret == ESP_OK) {
-        ESP_LOGI(TAG,
-                 "OTA complete! Resetting failure counter and rebooting...");
-        ota_reset_fail_count();
+        ESP_LOGI(TAG, "OTA complete! Rebooting...");
         esp_restart();
     } else {
         ESP_LOGE(TAG, "OTA failed: %s", esp_err_to_name(ret));
-        uint8_t fail_count = ota_get_fail_count() + 1;
-        ota_set_fail_count(fail_count);
-        ESP_LOGE(TAG, "OTA failure count: %d / %d", fail_count,
-                 OTA_MAX_FAILURES);
-
-        if (fail_count >= OTA_MAX_FAILURES) {
-            ESP_LOGE(TAG,
-                     "Max OTA failures reached (%d). Rolling back to previous "
-                     "firmware...",
-                     OTA_MAX_FAILURES);
-            ota_reset_fail_count();
-            esp_ota_mark_app_invalid_rollback_and_reboot();
-            // Does not return
-        }
-
         ESP_LOGW(TAG, "Rebooting to retry OTA later...");
         esp_restart();
     }
@@ -346,17 +358,6 @@ void ota_task(void* arg) {
         if (g_ota_requested) {
             g_ota_requested = false;
 
-            uint8_t fail_count = ota_get_fail_count();
-            if (fail_count >= OTA_MAX_FAILURES) {
-                ESP_LOGE(TAG,
-                         "OTA blocked: %d consecutive failures reached limit. "
-                         "Rolling back to previous firmware...",
-                         fail_count);
-                ota_reset_fail_count();
-                esp_ota_mark_app_invalid_rollback_and_reboot();
-                continue;
-            }
-
             ota_countdown_active = true;
         }
 
@@ -377,23 +378,6 @@ void ota_task(void* arg) {
 // ====================
 
 /**
- * @brief Check OTA failure counter at boot and rollback if limit exceeded.
- *        Call this early in app_main() to catch reboot loops from failed OTA.
- */
-void ota_check_rollback_on_boot(void) {
-    uint8_t fail_count = ota_get_fail_count();
-    if (fail_count >= OTA_MAX_FAILURES) {
-        ESP_LOGE(TAG,
-                 "Boot: OTA failure count %d >= %d. Rolling back to previous "
-                 "firmware...",
-                 fail_count, OTA_MAX_FAILURES);
-        ota_reset_fail_count();
-        esp_ota_mark_app_invalid_rollback_and_reboot();
-        // Does not return
-    }
-}
-
-/**
  * @brief FreeRTOS task: monitor free heap every 5 seconds and update
  *        low/critical heap statistics.
  */
@@ -410,6 +394,7 @@ void health_monitor_task(void* arg) {
         }
 
         vTaskDelay(pdMS_TO_TICKS(5000));
+        firmware_trial_check(mesh_channel_working());
 
         uint32_t free_heap = esp_get_free_heap_size();
         uint32_t current_time = esp_timer_get_time() / 1000;

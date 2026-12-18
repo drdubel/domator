@@ -88,6 +88,21 @@ void mesh_rx_task(void* arg) {
             continue;
         }
 
+        if (err == ESP_ERR_MESH_NOT_INIT || err == ESP_ERR_MESH_NOT_START) {
+            // mesh_channel.c is restarting the stack.
+            esp_task_wdt_reset();
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        if (err == ESP_ERR_MESH_ARGUMENT) {
+            // A frame that is too long, dropped. Waiting here would let one
+            // faulty node keep this one from receiving anything else.
+            esp_task_wdt_reset();
+            vTaskDelay(1);
+            continue;
+        }
+
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "Mesh recv error: %s", esp_err_to_name(err));
             esp_task_wdt_reset();
@@ -158,6 +173,16 @@ void mesh_rx_task(void* arg) {
                     relay_sync_all_states();
                 }
 
+                break;
+            }
+
+            case MSG_TYPE_CONFIG: {
+                if (msg->data[0] == CONFIG_CHANNEL_HINT)
+                    mesh_channel_hint(msg->data[1], msg->data[2]);
+                else if (msg->data[0] == CONFIG_ROUTES_PART)
+                    routes_collect(msg->data, msg->data_len);
+                else if (msg->data[0] == CONFIG_ROUTER_FAILED)
+                    mesh_channel_failed(msg->data, msg->data_len);
                 break;
             }
 
@@ -376,16 +401,14 @@ void node_publish_status(void) {
     cJSON_AddStringToObject(json, "type", type_str);
     if (g_node_type == NODE_TYPE_SWITCH_C3) {
         cJSON_AddBoolToObject(json, "gateway", remote_gateway_enabled());
-        uint8_t mac[6], primary = 0;
-        wifi_second_chan_t secondary;
+        uint8_t mac[6];
         char address[18];
         if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK) {
             snprintf(address, sizeof(address), MACSTR, MAC2STR(mac));
             cJSON_AddStringToObject(json, "gatewayMac", address);
         }
-        if (esp_wifi_get_channel(&primary, &secondary) == ESP_OK)
-            cJSON_AddNumberToObject(json, "radioChannel", primary);
     }
+    cJSON_AddNumberToObject(json, "radioChannel", mesh_channel_current());
     if (g_node_type == NODE_TYPE_PRESENCE) presence_add_status(json);
     cJSON_AddNumberToObject(json, "parentId", g_parent_id);
     cJSON_AddNumberToObject(json, "freeHeap", free_heap);
@@ -430,12 +453,14 @@ void node_publish_status(void) {
  * Waits 5 seconds after start-up to let the mesh stabilise, then loops
  * every STATUS_REPORT_INTERVAL_MS.  Root nodes call root_publish_status();
  * leaf nodes call node_publish_status() to send a mesh message to the root.
+ * The copies of the button routes are kept up to date along the way.
  * Pauses during OTA.
  */
 void status_report_task(void* arg) {
     ESP_LOGI(TAG, "Status report task started");
 
     vTaskDelay(pdMS_TO_TICKS(5000));
+    int until_routes = 0;
 
     while (true) {
         if (g_ota_in_progress) {
@@ -448,10 +473,18 @@ void status_report_task(void* arg) {
 
         if (g_is_root) {
             root_publish_status();
+            mesh_channel_report();
+            routes_refresh();
         }
 
         if (!g_is_root && g_mesh_connected) {
             node_publish_status();
+            if (until_routes-- <= 0) {
+                routes_ask();
+                until_routes = ROUTES_ASK_INTERVAL_MS / STATUS_REPORT_INTERVAL_MS;
+            }
+        } else {
+            until_routes = 0;  // ask again after joining a mesh
         }
 
         vTaskDelay(pdMS_TO_TICKS(STATUS_REPORT_INTERVAL_MS));

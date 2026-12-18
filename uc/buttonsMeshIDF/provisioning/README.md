@@ -148,8 +148,9 @@ keys retain their existing mesh, buttons, LEDs and relay behavior.
    disables gateway mode; credentials remain in their separate partition.
 4. Hover over **Gateway: on** to obtain its **STA MAC address** and actual
    radio channel. This is not its numeric device ID: existing device IDs use
-   the softAP MAC. Fix the Wi-Fi router's channel; channel changes require
-   re-provisioning remotes.
+   the softAP MAC. The channel is only a starting point: when the mesh follows
+   its router to another one, remotes
+   [find it again](../mesh-channel.md#battery-remotes).
 5. For each C3 SuperMini remote, retain the installation/OTA credential rows
    and add:
 

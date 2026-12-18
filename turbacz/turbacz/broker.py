@@ -404,6 +404,8 @@ async def handle_root_state(payload_str):
     image = "switch" if data["type"] == "presence" else data["type"]
     state_manager.set_firmware_version(data["deviceId"], image, data["firmware"])
     state_manager.set_device_rssi(data["deviceId"], int(data["rssi"]))
+    if state_manager.update_mesh(data["deviceId"], data):
+        await state_manager.send_online_status()  # RCM redraws the mesh without waiting
 
     if data["parentId"] in relays:
         parent_name = relays[data["parentId"]][0]  # Extract name from tuple

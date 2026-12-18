@@ -70,8 +70,10 @@ remote_channel,data,u8,11
 remote_key,data,string,<same 64 hex digits as gateway and all possible roots>
 ```
 
-`gateway_mac` is the enabled gateway's **STA** MAC from RCM, and the channel
-must match its actual mesh radio channel. Provision and reset:
+`gateway_mac` is the enabled gateway's **STA** MAC from RCM. `remote_channel` is
+only where the remote looks for it first: if the mesh is or moves elsewhere, the
+remote [finds the channel itself](mesh-channel.md#battery-remotes). Provision and
+reset:
 
 ```sh
 ./provisioning/provision.sh -C esp32c6 -p /dev/cu.usbmodemXXX -c /path/to/private.csv
@@ -85,6 +87,12 @@ not count as a computer connection.
 Updated Turbacz registers the Beetle with four buttons; map a-d as usual.
 With an older backend, set the device's button count to **4** in RCM after
 its first heartbeat.
+
+The remote cannot tell which gateway hears it, so its status says `parentId`
+0. The root puts in the gateway's device ID (its own when it is the gateway),
+so RCM's mesh view and the Grafana mesh graph show the remote under its
+gateway. With a root on older firmware, Turbacz assumes the only enabled
+gateway.
 
 For OTA, update Turbacz and use its **C6 Remote FW** upload button with
 `.pio/build/esp32c6/firmware.bin`. Provision `ota_url` with the authenticated
@@ -111,8 +119,9 @@ the next transmission/heartbeat; the double-press/hold gesture is also retained.
   command duplicate history. RTC-backed time includes time spent asleep.
   Button activity does not write flash/NVS.
 - The Wi-Fi stack starts only when needed, uses RAM settings, and stops before
-  sleep. ESP-NOW uses the fixed provisioned channel: no discovery scan, Wi-Fi
-  association, MQTT connection, or mesh maintenance on the battery device.
+  sleep. ESP-NOW uses the channel where the gateway last answered and searches
+  the others only if its radio is silent: no Wi-Fi association, MQTT connection,
+  or mesh maintenance on the battery device.
 - The LED is held off during sleep. Routine boot/application logging is reduced.
   C6 activity flashes are disabled by default (`DOMATOR_REMOTE_ACTIVITY_LED`);
   the blue LED is driven LOW from startup, including while unprovisioned.

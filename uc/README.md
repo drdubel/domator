@@ -15,6 +15,9 @@ For the **DFRobot Beetle ESP32-C6 V1.1 battery switch**, see
 For the **ESP32-C3 SuperMini presence sensor** (Waveshare HMMD mmWave,
 SKU 26536), see [wiring, provisioning and RCM configuration](buttonsMeshIDF/presence-sensor.md).
 
+How the mesh finds the Wi-Fi channel and works without a router:
+[mesh channel and offline operation](buttonsMeshIDF/mesh-channel.md).
+
 Each subdirectory is an independent firmware project with its own `platformio.ini`.
 
 ## Credentials

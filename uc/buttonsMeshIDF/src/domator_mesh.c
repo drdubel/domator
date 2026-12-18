@@ -51,6 +51,7 @@ uint64_t g_parent_id = 0;
 
 esp_mqtt_client_handle_t g_mqtt_client = NULL;
 volatile bool g_mqtt_connected = false;
+volatile uint32_t g_mqtt_sessions = 0;
 
 // Routing configuration (root only)
 device_connections_t g_connections[MAX_NODES] = {0};
@@ -329,6 +330,7 @@ void app_main(void) {
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+    firmware_trial_start();
 
     // Settings come from NVS, never from the binary. Load them before WiFi,
     // the mesh or MQTT are touched -- all three read from here.
@@ -379,6 +381,7 @@ void app_main(void) {
     }
     if (g_node_type == NODE_TYPE_UNKNOWN) detect_hardware_type();
     remote_gateway_load();
+    routes_load();
 
     g_mesh_tx_queue = xQueueCreate(MESH_TX_QUEUE_SIZE, sizeof(mesh_app_msg_t));
     if (g_mesh_tx_queue == NULL) {

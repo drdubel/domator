@@ -127,6 +127,14 @@ def validate_payload(topic, payload):
             raise ValueError("Invalid gateway address")
         if "radioChannel" in data:
             integer(data["radioChannel"], 0, 14)
+        # Where a node sits in the mesh; RCM draws the tree from these.
+        if "meshLayer" in data:
+            integer(data["meshLayer"], 0, 25)  # ESP-MESH trees have at most 25 layers
+        if "peerCount" in data:
+            integer(data["peerCount"], -1, 65535)  # nodes besides the root
+        for key in ("disconnects", "lowHeap"):
+            if key in data:
+                integer(data[key], 0, 2**32 - 1)
         for key in ("presence", "radar", "active"):
             if key in data:
                 integer(data[key], 0, 1)

@@ -130,6 +130,38 @@ enabled = true
 base_topic = "zigbee2mqtt"
 ```
 
+### RCM mesh view
+
+**Mesh** in the RCM header, or `/rcm#mesh`, shows how the devices hang
+together: the router, the root and the ESP-MESH tree below it, with each
+battery remote under the gateway that hears it. The view only reads. It pans
+and zooms like the connections view, and each view keeps its own position.
+
+- Turbacz sends the tree with every `online_status`, built from the status
+  each device reports every 15 seconds (remotes every minute). A new device,
+  parent or root is sent at once. A line has the colour of the child's signal,
+  in the same steps as the cards' signal bars. ESP-NOW lines are dashed,
+  guessed ones dotted, and offline devices' lines grey.
+- **Tree** or **Radial** arranges the cards and follows every change. A card
+  dragged aside stays there until the tree next changes. **Fit** shows
+  everything.
+- Selecting a device lights its way to the router and everything below it. It
+  also draws the way its button presses go: up to the root, then down to each
+  relay. **Details** has a summary, the warnings, the selected device and a
+  sortable list of all devices.
+- Warnings: a split mesh (more than one root), nodes on another channel than
+  the root, links weaker than -80 dBm, parents that send no reports, fewer
+  nodes reporting than the root counts, offline devices, layer 5 or deeper,
+  three or more parent changes in an hour, less than 40 kB free memory, a
+  restart in the last hour, and older firmware.
+- Offline devices stay where they were for as long as they are in RCM.
+  Turbacz keeps the tree only in memory: after a restart, each device appears
+  again with its next report.
+- A remote's parent is its gateway, which the root names in the remote's
+  status. Roots with older firmware send `parentId` 0 instead. Turbacz then
+  assumes the gateway, if only one is enabled or only one of the enabled
+  gateways is online.
+
 ### Lights page
 
 `/lights` shows every named relay output, grouped by section. Outputs that

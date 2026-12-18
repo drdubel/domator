@@ -63,6 +63,12 @@ jobs:
           /tmp/presence-schedule-test
           clang -fsanitize=address,undefined -I uc/buttonsMeshIDF/src uc/buttonsMeshIDF/tests/relay_group_test.c -o /tmp/relay-group-test
           /tmp/relay-group-test
+          clang -fsanitize=address,undefined -I uc/buttonsMeshIDF/src uc/buttonsMeshIDF/tests/relay_forward_test.c -o /tmp/relay-forward-test
+          /tmp/relay-forward-test
+          clang -fsanitize=address,undefined -I uc/buttonsMeshIDF/src uc/buttonsMeshIDF/tests/route_cache_test.c -o /tmp/route-cache-test
+          /tmp/route-cache-test
+          clang -O1 -fsanitize=address,undefined -I uc/buttonsMeshIDF/src uc/buttonsMeshIDF/tests/mesh_agent_test.c -o /tmp/mesh-agent-test -lm
+          /tmp/mesh-agent-test
           clang++ -std=c++11 -fsanitize=address,undefined -I uc/blinds_wifi/src uc/blinds_wifi/tests/command_parser_test.cpp -o /tmp/blind-test
           /tmp/blind-test
           clang++ -std=c++11 -fsanitize=address,undefined -I uc/heating/src uc/heating/tests/command_parser_test.cpp -o /tmp/heating-test
@@ -72,7 +78,7 @@ jobs:
           python3 - <<'PYTHON'
           import struct
           from pathlib import Path
-          for kind, data in [('B', b'a1'), ('R', b'A1'), ('P', b'00'), ('T', b'S'), ('Y', b''), ('U', b''), ('C', b'a1'), ('S', b'{}'), ('E', b'x' * 250)]:
+          for kind, data in [('B', b'a1'), ('R', b'A1'), ('P', b'00'), ('T', b'S'), ('Y', b''), ('U', b''), ('C', b'a1'), ('S', b'{}'), ('E', b'x' * 250), ('G', b'C\x0b\x01')]:
               Path('/tmp/mesh-corpus', kind).write_bytes(struct.pack('<QBHIB512s', 1, ord(kind), len(data), 0, 0, data))
           PYTHON
           /tmp/mesh-fuzz /tmp/mesh-corpus -runs=100000 -max_len=528

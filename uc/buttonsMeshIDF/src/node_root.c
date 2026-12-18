@@ -21,7 +21,9 @@
 
 #include "cJSON.h"
 #include "domator_mesh.h"
+#include "relay_forward.h"
 #include "remote_protocol.h"
+#include "route_cache.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
@@ -34,6 +36,7 @@ static const int MAX_MQTT_PAYLOAD_SIZE = 8192;
 /** Persistent MQTT configuration buffers (must outlive mqtt_init). */
 static char g_mqtt_client_id[32] = {0};
 static char g_mqtt_lwt_message[256] = {0};
+static bool s_renewing;  // node_root_renew() has ended the MQTT session
 
 /** @brief Maps device_id to mesh address and last-seen metadata. */
 typedef struct {
@@ -163,6 +166,32 @@ void root_register_remote(uint64_t device_id, mesh_addr_t* gateway) {
              MAC2STR(gateway->addr));
 }
 
+/**
+ * @brief The gateway that forwarded a packet of remote @p id from mesh
+ *        address @p from: a switch, or this root itself.
+ * @return Its device ID, or 0 if @p id is no remote or the gateway is unknown.
+ */
+static uint64_t registry_gateway(uint64_t id, const mesh_addr_t* from) {
+    bool remote = false;
+    uint64_t gateway = 0;
+    if (xSemaphoreTake(registry_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return 0;
+    for (int i = 0; i < node_count; i++) {
+        const node_registry_entry_t* node = &node_registry[i];
+        // Remotes are registered at the address of their gateway too.
+        if (node->device_id == id)
+            remote = node->node_type[0] == REMOTE_DEVICE_TYPE;
+        else if (node->node_type[0] != REMOTE_DEVICE_TYPE &&
+                 !memcmp(node->mesh_addr.addr, from->addr, 6))
+            gateway = node->device_id;
+    }
+    xSemaphoreGive(registry_mutex);
+    uint8_t self[6];
+    if (remote && !gateway && esp_wifi_get_mac(WIFI_IF_STA, self) == ESP_OK &&
+        !memcmp(self, from->addr, 6))
+        gateway = g_device_id;
+    return remote ? gateway : 0;
+}
+
 static bool send_remote_or_mesh(mesh_app_msg_t* msg, tx_priority_t prio,
                                  mesh_addr_t* dest) {
     if (msg->msg_type == MSG_TYPE_ESPNOW && remote_gateway_enabled()) {
@@ -182,6 +211,25 @@ static void relay_state_record(uint64_t relay_id, char output, bool on) {
     portEXIT_CRITICAL(&relay_states_lock);
 }
 
+/**
+ * @brief Pass a relay command on to the root of the mesh that has the relay.
+ *
+ * For a relay this root has no node for, while another mesh is apart from this
+ * one (relay_forward.h). The broker gets the command in the form Turbacz uses,
+ * and the root that has the relay runs it. Not retained and not queued by
+ * QoS: a command that is late is worse than one that is lost.
+ *
+ * @param level '0' or '1' to set the output, 0 to toggle it.
+ * @return true if the broker was handed the command.
+ */
+static bool forward_relay_command(uint64_t relay_id, char output, char level) {
+    char topic[RELAY_FORWARD_TOPIC_SIZE], payload[2];
+    int len = relay_forward_message(topic, payload, relay_id, output, level);
+    esp_mqtt_client_handle_t client = g_mqtt_client;
+    return len && client && g_mqtt_connected &&
+           esp_mqtt_client_publish(client, topic, payload, len, 0, 0) >= 0;
+}
+
 /** @brief Ask a relay to report every output with MSG_TYPE_RELAY_STATE. */
 static void request_relay_sync(uint64_t relay_id, mesh_addr_t* addr) {
     mesh_app_msg_t sync_msg = {0};
@@ -189,6 +237,16 @@ static void request_relay_sync(uint64_t relay_id, mesh_addr_t* addr) {
     sync_msg.msg_type = MSG_TYPE_SYNC_REQUEST;
     mesh_queue_to_node(&sync_msg, TX_PRIO_NORMAL, addr);
     ESP_LOGI(TAG, "Sent sync request to device %" PRIu64, relay_id);
+}
+
+/** @brief Let all relays report: Turbacz has missed what was switched while
+ *         the broker was out of reach. */
+static void resync_relays(void) {
+    if (xSemaphoreTake(registry_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return;
+    for (int i = 0; i < node_count; i++)
+        if (node_registry[i].node_type[0] == DEVICE_TYPE_RELAY)
+            request_relay_sync(node_registry[i].device_id, &node_registry[i].mesh_addr);
+    xSemaphoreGive(registry_mutex);
 }
 
 /**
@@ -435,7 +493,18 @@ void root_handle_mesh_message(mesh_addr_t* from, mesh_app_msg_t* msg) {
                 portENTER_CRITICAL(&relay_states_lock);
                 bool known = relay_states_known(&relay_states, msg->src_id);
                 portEXIT_CRITICAL(&relay_states_lock);
+                registry_update(msg->src_id, from,
+                                (char[]){DEVICE_TYPE_RELAY, 0});
                 if (!known) request_relay_sync(msg->src_id, from);
+            }
+            if (g_mqtt_connected && strstr(msg->data, "\"type\":\"remote\"")) {
+                // Turbacz draws a remote under the gateway that heard it.
+                uint64_t gateway = registry_gateway(msg->src_id, from);
+                size_t len = gateway ? remote_status_parent(msg->data,
+                                           msg->data_len, sizeof(msg->data),
+                                           gateway)
+                                     : 0;
+                if (len) msg->data_len = len;
             }
             if (g_mqtt_connected) {
                 char topic[64];
@@ -458,6 +527,16 @@ void root_handle_mesh_message(mesh_addr_t* from, mesh_app_msg_t* msg) {
             if (type_str[0] == DEVICE_TYPE_RELAY)
                 request_relay_sync(msg->src_id, from);
 
+            break;
+        }
+
+        case MSG_TYPE_CONFIG: {
+            if (msg->data[0] == CONFIG_CHANNEL_HINT)
+                mesh_channel_hint(msg->data[1], msg->data[2]);
+            else if (msg->data[0] == CONFIG_ROUTES_QUERY)
+                routes_answer(from, msg->data);
+            else if (msg->data[0] == CONFIG_ROUTER_FAILED)
+                mesh_channel_failed(msg->data, msg->data_len);
             break;
         }
 
@@ -565,8 +644,16 @@ static void route_blind_press(uint64_t from_id, char button,
 
     mesh_addr_t dest = {0};
     if (!registry_find(relay_id, &dest)) {
-        ESP_LOGW(TAG, "route_blind_press: relay %" PRIu64 " not in registry",
-                 relay_id);
+        // A toggle, like for a relay of this mesh.
+        if (forward_relay_command(relay_id, output_to_toggle, 0))
+            ESP_LOGI(TAG,
+                     "Blind %s-press: relay %" PRIu64
+                     " is not in this mesh, passed output '%c' on",
+                     is_long_press ? "long" : "short", relay_id,
+                     output_to_toggle);
+        else
+            ESP_LOGW(TAG, "route_blind_press: relay %" PRIu64 " not in registry",
+                     relay_id);
         return;
     }
 
@@ -688,6 +775,19 @@ static void route_button_to_relays(uint64_t from_id, char button, int state) {
                      "Routed button '%c' of type %d from %" PRIu64
                      " to relay command '%s' on device %" PRIu64,
                      button, type, from_id, cmd.data, target->target_node_id);
+        } else if (forward_relay_command(target->target_node_id,
+                                         target->relay_command[0], level)) {
+            // The other root does not report to this one, so the state is
+            // assumed here as well, for the groups it is part of.
+            if (level)
+                relay_state_record(target->target_node_id,
+                                   target->relay_command[0], level == '1');
+            ESP_LOGI(TAG,
+                     "Passed button '%c' of type %d from %" PRIu64
+                     " on to relay '%c' of device %" PRIu64
+                     ", which is not in this mesh",
+                     button, type, from_id, target->relay_command[0],
+                     target->target_node_id);
         } else {
             ESP_LOGW(TAG, "No mesh address found for target device %" PRIu64,
                      target->target_node_id);
@@ -753,16 +853,14 @@ void root_publish_status(void) {
     if (g_node_type == NODE_TYPE_PRESENCE) presence_add_status(json);
     if (g_node_type == NODE_TYPE_SWITCH_C3) {
         cJSON_AddBoolToObject(json, "gateway", remote_gateway_enabled());
-        uint8_t mac[6], primary = 0;
-        wifi_second_chan_t secondary;
+        uint8_t mac[6];
         char address[18];
         if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK) {
             snprintf(address, sizeof(address), MACSTR, MAC2STR(mac));
             cJSON_AddStringToObject(json, "gatewayMac", address);
         }
-        if (esp_wifi_get_channel(&primary, &secondary) == ESP_OK)
-            cJSON_AddNumberToObject(json, "radioChannel", primary);
     }
+    cJSON_AddNumberToObject(json, "radioChannel", mesh_channel_current());
     cJSON_AddNumberToObject(json, "isRoot", 1);
     cJSON_AddNumberToObject(json, "freeHeap", free_heap);
     cJSON_AddNumberToObject(json, "uptime", uptime);
@@ -865,33 +963,36 @@ static void publish_connection_status(bool connected) {
  * @brief Handle MQTT client lifecycle events.
  *
  * On MQTT_EVENT_CONNECTED subscribes to switch/relay command topics and
- * publishes a connection status message (once per connection).  On
+ * publishes a connection status message, which Turbacz answers with the
+ * routes.  On
  * MQTT_EVENT_DATA forwards the payload to handle_mqtt_command().
  */
 static void mqtt_event_handler(void* handler_args, esp_event_base_t base,
                                int32_t event_id, void* event_data) {
     esp_mqtt_event_handle_t event = event_data;
-    static bool connection_status_published = false;
 
     switch (event_id) {
         case MQTT_EVENT_CONNECTED:
             ESP_LOGI(TAG, "MQTT connected");
+            g_mqtt_sessions++;
             g_mqtt_connected = true;
             esp_mqtt_client_subscribe(g_mqtt_client, "/switch/cmd/+", 0);
             esp_mqtt_client_subscribe(g_mqtt_client, "/switch/cmd", 0);
             esp_mqtt_client_subscribe(g_mqtt_client, "/relay/cmd/+", 0);
             esp_mqtt_client_subscribe(g_mqtt_client, "/relay/cmd", 0);
+            esp_mqtt_client_subscribe(g_mqtt_client, mesh_channel_topic(), 0);
 
-            if (!connection_status_published) {
-                publish_connection_status(true);
-                connection_status_published = true;
-            }
+            publish_connection_status(true);
+            resync_relays();
             break;
 
         case MQTT_EVENT_DISCONNECTED:
             ESP_LOGW(TAG, "MQTT disconnected");
             g_mqtt_connected = false;
-            connection_status_published = false;
+            // Ended by node_root_renew(): connect again at once, not after
+            // the reconnect timeout.
+            if (__atomic_exchange_n(&s_renewing, false, __ATOMIC_ACQ_REL))
+                esp_mqtt_client_reconnect(event->client);
             break;
 
         case MQTT_EVENT_SUBSCRIBED:
@@ -899,6 +1000,9 @@ static void mqtt_event_handler(void* handler_args, esp_event_base_t base,
             break;
 
         case MQTT_EVENT_DATA:
+            if (mesh_channel_rival(event->topic, event->topic_len, event->data,
+                                   event->data_len))
+                break;
             ESP_LOGI(TAG, "MQTT data received: topic=%.*s, data=%.*s",
                      event->topic_len, event->topic, event->data_len,
                      event->data);
@@ -1073,7 +1177,14 @@ static void parse_json_connections(cJSON* data) {
 
         device_index++;
     }
+    // Devices that are no longer in the configuration
+    for (; device_index < MAX_NODES; device_index++) {
+        device_connections_t* device = &g_connections[device_index];
+        for (int i = 0; i < MAX_BUTTONS_EXTENDED; i++) free(device->buttons[i].targets);
+        memset(device, 0, sizeof(device_connections_t));
+    }
     xSemaphoreGive(g_connections_mutex);
+    routes_received();
 }
 
 /**
@@ -1107,6 +1218,7 @@ static void print_all_button_types(void) {
  */
 static void parse_json_button_types(cJSON* data) {
     if (!data || !cJSON_IsObject(data)) return;
+    if (xSemaphoreTake(g_button_types_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) return;
 
     int device_index = 0;
     cJSON* device_item = NULL;
@@ -1135,6 +1247,9 @@ static void parse_json_button_types(cJSON* data) {
 
         device_index++;
     }
+    if (device_index < MAX_NODES)
+        memset(&g_button_types[device_index], 0, (MAX_NODES - device_index) * sizeof(button_types_t));
+    xSemaphoreGive(g_button_types_mutex);
 
     print_all_button_types();
 }
@@ -1263,6 +1378,95 @@ static void parse_json_blind_pairs(cJSON* data) {
 
     xSemaphoreGive(g_blind_pairs_mutex);
     ESP_LOGI(TAG, "Loaded %d blind pair(s)", g_blind_pair_count);
+}
+
+// ====================
+// Copy of the Routes for an Offline Start
+// ====================
+
+size_t root_pack_routes(uint8_t* buf, size_t size) {
+    static route_writer_t w;  // used by the status task only
+    w = (route_writer_t){.buf = buf, .size = size};
+    if (!node_root_ready() || xSemaphoreTake(g_connections_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return 0;
+    for (int i = 0; i < MAX_NODES; i++) {
+        const device_connections_t* device = &g_connections[i];
+        if (!device->device_id) continue;
+        uint8_t types[ROUTES_TYPES];
+        for (int b = 0; b < ROUTES_TYPES; b++) {
+            int type = get_button_type(device->device_id, 'a' + b);
+            types[b] = type > 0 ? type : 0;
+        }
+        route_write_types(&w, device->device_id, types);
+        for (int b = 0; b < MAX_BUTTONS_EXTENDED; b++)
+            for (int t = 0; t < device->buttons[b].num_targets; t++) {
+                const route_target_t* target = &device->buttons[b].targets[t];
+                if (target->target_node_id && route_letter(target->relay_command[0]))
+                    route_write_output(&w, b, target->target_node_id, target->relay_command[0]);
+            }
+    }
+    xSemaphoreGive(g_connections_mutex);
+    if (xSemaphoreTake(g_blind_pairs_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return 0;
+    for (int i = 0; i < g_blind_pair_count; i++)
+        route_write_blind(&w, g_blind_pairs[i].relay_id, g_blind_pairs[i].power_id, g_blind_pairs[i].dir_id);
+    xSemaphoreGive(g_blind_pairs_mutex);
+    if (w.full) ESP_LOGW(TAG, "Too many routes to keep a copy; buttons will not work after a start without a router");
+    return w.full ? 0 : w.len;
+}
+
+/** @brief Forget the routes: from now on they change at another root. */
+static void clear_routes(void) {
+    routes_released();
+    if (xSemaphoreTake(g_connections_mutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+        for (int i = 0; i < MAX_NODES; i++)
+            for (int b = 0; b < MAX_BUTTONS_EXTENDED; b++) free(g_connections[i].buttons[b].targets);
+        memset(g_connections, 0, sizeof(g_connections));
+        xSemaphoreGive(g_connections_mutex);
+    }
+    if (xSemaphoreTake(g_button_types_mutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+        memset(g_button_types, 0, sizeof(g_button_types));
+        xSemaphoreGive(g_button_types_mutex);
+    }
+    if (g_blind_pairs_mutex && xSemaphoreTake(g_blind_pairs_mutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+        g_blind_pair_count = 0;
+        xSemaphoreGive(g_blind_pairs_mutex);
+    }
+}
+
+void root_unpack_routes(const uint8_t* buf, size_t len) {
+    static route_reader_t reader;  // routes_apply() holds a lock
+    reader = (route_reader_t){.buf = buf, .len = len};
+    route_record_t rec;
+    route_kind_t kind;
+    int device = -1, routes = 0;
+    if (xSemaphoreTake(g_connections_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) return;
+    if (g_connections[0].device_id) {  // still has those from Turbacz
+        xSemaphoreGive(g_connections_mutex);
+        return;
+    }
+    while ((kind = route_read(&reader, &rec)) > ROUTE_INVALID) {
+        if (kind == ROUTE_BLIND) {
+            if (g_blind_pair_count == MAX_BLIND_PAIRS || xSemaphoreTake(g_blind_pairs_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) continue;
+            g_blind_pairs[g_blind_pair_count++] = (blind_pair_t){rec.relay, rec.output, rec.direction};
+            xSemaphoreGive(g_blind_pairs_mutex);
+        } else if (kind == ROUTE_TYPES) {
+            if (++device == MAX_NODES) break;
+            g_connections[device].device_id = rec.device;
+            if (xSemaphoreTake(g_button_types_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) continue;
+            g_button_types[device].device_id = rec.device;
+            memcpy(g_button_types[device].types, rec.types, sizeof(rec.types));
+            xSemaphoreGive(g_button_types_mutex);
+        } else if (device >= 0) {
+            button_route_t* route = &g_connections[device].buttons[rec.button];
+            if (route->num_targets == MAX_ROUTES_PER_BUTTON) continue;
+            route_target_t* grown = realloc(route->targets, (route->num_targets + 1) * sizeof(route_target_t));
+            if (!grown) break;
+            route->targets = grown;
+            route->targets[route->num_targets++] = (route_target_t){rec.relay, {rec.output}};
+            routes++;
+        }
+    }
+    xSemaphoreGive(g_connections_mutex);
+    ESP_LOGI(TAG, "Using the stored copy of %d button routes", routes);
 }
 
 /**
@@ -1592,6 +1796,7 @@ void node_root_start(void) {
     if (!g_blind_pairs_mutex) {
         g_blind_pairs_mutex = xSemaphoreCreateMutex();
     }
+    routes_apply();
 
     ESP_LOGI(TAG, "Starting root services...");
 }
@@ -1685,6 +1890,16 @@ void mqtt_init(void) {
     }
 }
 
+/* A session that seems to go on may run through a dead connection, or through
+ * one that the access point has dropped meanwhile. */
+void node_root_renew(void) {
+    esp_mqtt_client_handle_t client = g_mqtt_client;
+    if (!client || !g_mqtt_connected) return;
+    ESP_LOGI(TAG, "Connected to the router again: renewing the MQTT session");
+    __atomic_store_n(&s_renewing, true, __ATOMIC_RELEASE);
+    esp_mqtt_client_disconnect(client);
+}
+
 // ====================
 // MQTT Cleanup
 // ====================
@@ -1705,11 +1920,17 @@ void node_root_stop(void) {
             publish_connection_status(false);
         }
 
-        // Stop and destroy MQTT client
-        esp_mqtt_client_stop(g_mqtt_client);
-        esp_mqtt_client_destroy(g_mqtt_client);
-        g_mqtt_client = NULL;
+        // Take it away from the other tasks first: they may be publishing, or
+        // be here for the same reason.
         g_mqtt_connected = false;
+        esp_mqtt_client_handle_t client =
+            __atomic_exchange_n(&g_mqtt_client, NULL, __ATOMIC_ACQ_REL);
+        if (client) {
+            esp_mqtt_client_stop(client);
+            esp_mqtt_client_destroy(client);
+            g_mqtt_connected = false;
+        }
+        __atomic_store_n(&s_renewing, false, __ATOMIC_RELEASE);  // not for the next client
 
         ESP_LOGI(TAG, "MQTT client cleaned up");
     }
@@ -1720,6 +1941,7 @@ void node_root_stop(void) {
     portENTER_CRITICAL(&relay_states_lock);
     memset(&relay_states, 0, sizeof(relay_states));
     portEXIT_CRITICAL(&relay_states_lock);
+    clear_routes();
 
     g_is_root = false;  // Ensure we update root status
     ESP_LOGI(TAG, "Root services stopped");

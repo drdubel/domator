@@ -408,6 +408,7 @@ const wsManager = new WebSocketManager('/rcm/ws/', function (event) {
         highlightRoot()
         updateOnlineStatus()
         Object.keys(State.presenceSensors).forEach(updatePresenceStatus)
+        window.MeshView?.onStatus(msg)
         return
     }
 
@@ -453,11 +454,23 @@ function hideLoading() {
 const GRID_SPACING = 30
 const GRID_MIN_SPACING = 12
 const INTERACTION_SETTLE_MS = 160
+const ZOOMED_OUT_BELOW = 0.45
 let wrapperElement = null
 let gridElement = null
 let renderFrame = null
 let interactionTimer = null
 let viewAnimation = null
+
+// The wiring canvas and the mesh view (rcm-mesh.js) share the viewport, the dot
+// grid and this pan/zoom code. Each has its own canvas element and keeps its own
+// zoom and position.
+const CANVAS_VIEWS = {
+    connections: { canvas: 'canvas', storageKey: 'rcm_canvas_view', hash: '' },
+    mesh: { canvas: 'mesh-canvas', storageKey: 'rcm_mesh_view', hash: '#mesh' }
+}
+let activeView = 'connections'
+const viewPositions = {}
+if (location.hash === '#mesh') document.body.dataset.rcmView = 'mesh' // no flash of the wiring tools
 
 // jsdom has no animation frames; run the callback immediately there.
 function nextFrame(callback) {
@@ -489,6 +502,8 @@ function renderView() {
     renderFrame = null
     if (!canvasElement) return
     canvasElement.style.transform = `translate3d(${panX}px, ${panY}px, 0) scale(${zoomLevel})`
+    // Small print, such as the mesh view's signal labels, goes once it is unreadable.
+    wrapperElement?.classList.toggle('zoomed-out', zoomLevel < ZOOMED_OUT_BELOW)
     if (gridElement) {
         // The dot grid is a viewport-sized layer moved and scaled by transform only;
         // it repaints just when the dot spacing switches between power-of-two levels.
@@ -525,7 +540,7 @@ function applyVisualTransform() {
 let zoomLineLayers = null
 
 function showZoomLineLayers() {
-    if (!isFirefox || zoomLineLayers || !canvasElement) return
+    if (!isFirefox || zoomLineLayers || !canvasElement || activeView !== 'connections') return
     const NS = 'http://www.w3.org/2000/svg'
     const layer = zIndex => {
         const svg = document.createElementNS(NS, 'svg')
@@ -588,8 +603,9 @@ function resumeJsPlumb() {
     settleInteraction()
 }
 
+// jsPlumb keeps the wiring view's zoom while the mesh view is shown.
 function syncJsPlumb() {
-    jsPlumbInstance?.setZoom(zoomLevel)
+    if (activeView === 'connections') jsPlumbInstance?.setZoom(zoomLevel)
 }
 
 function viewportSize() {
@@ -700,6 +716,7 @@ function zoomAtPoint(factor, centerX, centerY, commit = false) {
 }
 
 function resetZoom() {
+    if (activeView === 'mesh') return window.MeshView?.fit()
     animateViewTo(CanvasView.DEFAULT_ZOOM, CanvasView.getDefaultPanX(), CanvasView.getDefaultPanY())
 }
 
@@ -718,6 +735,13 @@ function initPanning() {
     canvasElement = document.getElementById('canvas')
     gridElement = document.getElementById('canvas-grid')
     zoomLevelElement = document.getElementById('zoomLevel')
+
+    // Focusing something on a card off screen scrolls even this overflow: hidden
+    // box, which shifts the view away from panX/panY; only panning moves it.
+    wrapper.addEventListener('scroll', () => {
+        wrapper.scrollLeft = 0
+        wrapper.scrollTop = 0
+    })
 
     // ----------------- MOUSE PANNING -----------------
     wrapper.addEventListener('mousedown', e => {
@@ -751,13 +775,17 @@ function initPanning() {
     wrapper.addEventListener('click', e => {
         // Only clear highlights if clicking directly on wrapper or canvas (not on devices)
         if ((e.target === wrapper || e.target === canvasElement) && !isDragClick(e)) {
-            clearHighlights()
+            clearCanvasSelection()
         }
     })
 
+    // Mesh cards cannot be moved by touch, so a finger anywhere on that view pans it.
+    const isPanSurface = target => target === wrapper || target === canvasElement
+        || (activeView === 'mesh' && canvasElement.contains(target))
+
     // ----------------- TOUCH PANNING / PINCH -----------------
     wrapper.addEventListener('touchstart', e => {
-        if (e.touches.length === 1 && (e.target === wrapper || e.target === canvasElement)) {
+        if (e.touches.length === 1 && isPanSurface(e.target)) {
             isPanning = true
             const touch = e.touches[0]
             startX = touch.clientX - panX
@@ -824,7 +852,7 @@ function initPanning() {
             touchStartTarget === e.target &&
             (e.target === wrapper || e.target === canvasElement) &&
             !isPanning && !isPinching) {
-            clearHighlights()
+            clearCanvasSelection()
         }
         touchStartTarget = null
     }, { passive: true })
@@ -855,6 +883,10 @@ function initPanning() {
     // ----------------- INITIAL VIEW -----------------
     renderView()
     syncJsPlumb()
+    // /rcm#mesh opens the mesh view.
+    const viewFromHash = () => setCanvasView(location.hash === '#mesh' ? 'mesh' : 'connections')
+    window.addEventListener('hashchange', viewFromHash)
+    viewFromHash()
 }
 
 // Save/Load canvas view
@@ -863,11 +895,81 @@ function saveCanvasView() {
         return
     }
 
-    localStorage.setItem('rcm_canvas_view', JSON.stringify({
+    localStorage.setItem(CANVAS_VIEWS[activeView].storageKey, JSON.stringify({
         zoomLevel: zoomLevel,
         panX: panX,
         panY: panY
     }))
+}
+
+function savedCanvasView(name) {
+    if (!appSettings.rememberCanvasView) return null
+    try {
+        const view = JSON.parse(localStorage.getItem(CANVAS_VIEWS[name].storageKey))
+        if ([view?.zoomLevel, view?.panX, view?.panY].every(Number.isFinite)) return view
+    } catch {
+        // Unreadable: start from the default view.
+    }
+    return null
+}
+
+// Show the wiring canvas ('connections') or the mesh view ('mesh').
+function setCanvasView(name) {
+    if (!CANVAS_VIEWS[name] || !wrapperElement) return
+    document.body.dataset.rcmView = name
+    document.querySelectorAll('[data-view-switch]').forEach(button => {
+        button.setAttribute('aria-pressed', String(button.dataset.viewSwitch === name))
+    })
+    if (location.hash !== CANVAS_VIEWS[name].hash) {
+        history.replaceState(history.state, '', location.pathname + location.search + CANVAS_VIEWS[name].hash)
+    }
+    if (name === activeView) return
+    stopViewAnimation()
+    clearTimeout(interactionTimer)
+    interactionTimer = null
+    isPanning = isPinching = false
+    wrapperElement.classList.remove('interacting', 'grabbing')
+    hideZoomLineLayers()
+    viewPositions[activeView] = { zoomLevel, panX, panY }
+    saveCanvasView()
+    activeView = name
+    canvasElement = document.getElementById(CANVAS_VIEWS[name].canvas)
+    const view = viewPositions[name] || savedCanvasView(name)
+    if (view) ({ zoomLevel, panX, panY } = view)
+    if (name === 'mesh') window.MeshView?.activate({ fit: !view })
+    else window.MeshView?.deactivate()
+    renderView()
+    syncJsPlumb()
+}
+
+// Move the wiring view, or remember where to while the mesh view is shown.
+function moveConnectionsView(zoom, x, y) {
+    if (activeView === 'connections') animateViewTo(zoom, x, y)
+    else viewPositions.connections = { zoomLevel: clampZoom(zoom), panX: x, panY: y }
+}
+
+// Clicking empty canvas ends the selection of whichever view is shown.
+function clearCanvasSelection() {
+    if (activeView === 'mesh') window.MeshView?.clear()
+    else clearHighlights()
+}
+
+// Mesh view: select a device's card in the wiring view and bring it into sight.
+function showDeviceInConnections(deviceId, deviceType) {
+    setCanvasView('connections')
+    const relay = deviceType === 'relay8' || deviceType === 'relay16'
+    const element = document.getElementById(`${relay ? 'relay' : 'switch'}-${deviceId}`)
+        || document.getElementById(`${relay ? 'switch' : 'relay'}-${deviceId}`)
+    if (!element || element.style.display === 'none') {
+        showToast('This device has no card shown in Connections', true)
+        return
+    }
+    highlightDevice(element.id)
+    const x = (parseFloat(element.style.left) || 0) + element.offsetWidth / 2
+    const y = (parseFloat(element.style.top) || 0) + element.offsetHeight / 2
+    const { width, height } = viewportSize()
+    const zoom = Math.max(zoomLevel, 0.6)
+    animateViewTo(zoom, width / 2 - x * zoom, height / 2 - y * zoom)
 }
 
 // Save/Load device positions
@@ -1113,7 +1215,7 @@ function arrangeDevices(style = 'columns', { preserveSaved = false, focus = true
         const viewWidth = wrapper.clientWidth || window.innerWidth
         const viewHeight = wrapper.clientHeight || window.innerHeight - 120
         const fitZoom = Math.min(1, Math.max(CanvasView.MIN_ZOOM, Math.min((viewWidth - 80) / (maxX - minX), (viewHeight - 80) / (maxY - minY))))
-        animateViewTo(fitZoom,
+        moveConnectionsView(fitZoom,
             viewWidth / 2 - (minX + maxX) / 2 * fitZoom,
             viewHeight / 2 - (minY + maxY) / 2 * fitZoom)
     }
@@ -2338,6 +2440,8 @@ async function loadConfiguration() {
                     conn.setVisible(false)
                 })
             })
+            // Names and button routes shown in the mesh view.
+            window.MeshView?.refresh()
         }, 100)
 
         wsManager.send(JSON.stringify({ "type": "get_states" }))
@@ -2346,6 +2450,7 @@ async function loadConfiguration() {
         console.error('Error loading configuration:', error)
         isLoadingConnections = false
         hideLoading()
+        window.MeshView?.refresh() // it waited for this load
     }
 
     clearRootHighlight()
@@ -4484,6 +4589,7 @@ async function saveNameEdit() {
 
     closeModal('editNameModal')
     document.getElementById('editAutoOffGroup').style.display = 'none'
+    window.MeshView?.refresh()
 }
 
 function showToast(message, isError = false) {

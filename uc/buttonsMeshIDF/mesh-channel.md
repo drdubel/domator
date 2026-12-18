@@ -87,11 +87,15 @@ copy, the root logs `Too many routes to keep a copy`.
 ### While the mesh is split
 
 Each part of a split mesh has its own root, which knows only the relays of its
-own part. For a relay it does not know, a root passes the command on to the
-broker as `/relay/cmd/<relay ID>`, the form Turbacz uses, and the root that has
-the relay runs it ([`relay_forward.h`](src/relay_forward.h)). Buttons and blinds
-therefore keep working across the split, as long as both roots reach the broker.
-A command is not retained: one that is lost is not run later.
+own part. For a relay that is not in its part, a root passes the command on to
+the broker as `/relay/cmd/<relay ID>`, the form Turbacz uses, and the root that
+has the relay runs it ([`relay_forward.h`](src/relay_forward.h)). A relay that
+has left counts as not in it: a root keeps a node that has left in its list
+until it restarts, so it checks the mesh's routing table before it sends.
+Buttons and blinds therefore keep working across the split, as long as both
+roots reach the broker; without the broker the root tries a relay it knows at
+its old address, as before. A command is not retained: one that is lost is not
+run later.
 
 The other root does not report its relays to this one, so the root assumes the
 state it has set. A button for several outputs there may need one more press

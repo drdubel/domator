@@ -212,9 +212,28 @@ static void relay_state_record(uint64_t relay_id, char output, bool on) {
 }
 
 /**
+ * @brief Whether the mesh routes to the node at @p addr.
+ *
+ * The registry keeps a node that has left, at the address it had, for as long
+ * as this node is root, and a command for it goes nowhere. A relay that has
+ * joined the other half of a split mesh is such a node.
+ *
+ * @return false only if the routing table was read and lacks the address.
+ */
+static bool mesh_routes_to(const mesh_addr_t* addr) {
+    mesh_addr_t table[MAX_NODES];
+    int size = 0;
+    if (esp_mesh_get_routing_table(table, sizeof(table), &size) != ESP_OK)
+        return true;
+    for (int i = 0; i < size && i < MAX_NODES; i++)
+        if (!memcmp(table[i].addr, addr->addr, 6)) return true;
+    return false;
+}
+
+/**
  * @brief Pass a relay command on to the root of the mesh that has the relay.
  *
- * For a relay this root has no node for, while another mesh is apart from this
+ * For a relay that is not in this mesh, while another mesh is apart from this
  * one (relay_forward.h). The broker gets the command in the form Turbacz uses,
  * and the root that has the relay runs it. Not retained and not queued by
  * QoS: a command that is late is worse than one that is lost.
@@ -643,18 +662,23 @@ static void route_blind_press(uint64_t from_id, char button,
     char output_to_toggle = is_long_press ? dir_id : power_id;
 
     mesh_addr_t dest = {0};
-    if (!registry_find(relay_id, &dest)) {
-        // A toggle, like for a relay of this mesh.
-        if (forward_relay_command(relay_id, output_to_toggle, 0))
+    bool known = registry_find(relay_id, &dest);
+    if (!known || !mesh_routes_to(&dest)) {
+        // A toggle, like for a relay of this mesh. If it cannot be passed on,
+        // a relay that is known is tried at its old address, as before.
+        if (forward_relay_command(relay_id, output_to_toggle, 0)) {
             ESP_LOGI(TAG,
                      "Blind %s-press: relay %" PRIu64
                      " is not in this mesh, passed output '%c' on",
                      is_long_press ? "long" : "short", relay_id,
                      output_to_toggle);
-        else
+            return;
+        }
+        if (!known) {
             ESP_LOGW(TAG, "route_blind_press: relay %" PRIu64 " not in registry",
                      relay_id);
-        return;
+            return;
+        }
     }
 
     mesh_app_msg_t cmd = {0};
@@ -759,7 +783,25 @@ static void route_button_to_relays(uint64_t from_id, char button, int state) {
     for (int j = 0; j < count; j++) {
         route_target_t* target = &targets[j];
         mesh_addr_t dest = {0};
-        if (registry_find(target->target_node_id, &dest)) {
+        bool known = registry_find(target->target_node_id, &dest);
+        // The registry keeps a relay that has left this mesh, so one of
+        // another mesh may be known and still out of reach. If it cannot be
+        // passed on, a relay that is known is tried at its old address.
+        if ((!known || !mesh_routes_to(&dest)) &&
+            forward_relay_command(target->target_node_id,
+                                  target->relay_command[0], level)) {
+            // The other root does not report to this one, so the state is
+            // assumed here as well, for the groups it is part of.
+            if (level)
+                relay_state_record(target->target_node_id,
+                                   target->relay_command[0], level == '1');
+            ESP_LOGI(TAG,
+                     "Passed button '%c' of type %d from %" PRIu64
+                     " on to relay '%c' of device %" PRIu64
+                     ", which is not in this mesh",
+                     button, type, from_id, target->relay_command[0],
+                     target->target_node_id);
+        } else if (known) {
             mesh_app_msg_t cmd = {0};
             cmd.src_id = g_device_id;
             cmd.msg_type = MSG_TYPE_COMMAND;
@@ -775,19 +817,6 @@ static void route_button_to_relays(uint64_t from_id, char button, int state) {
                      "Routed button '%c' of type %d from %" PRIu64
                      " to relay command '%s' on device %" PRIu64,
                      button, type, from_id, cmd.data, target->target_node_id);
-        } else if (forward_relay_command(target->target_node_id,
-                                         target->relay_command[0], level)) {
-            // The other root does not report to this one, so the state is
-            // assumed here as well, for the groups it is part of.
-            if (level)
-                relay_state_record(target->target_node_id,
-                                   target->relay_command[0], level == '1');
-            ESP_LOGI(TAG,
-                     "Passed button '%c' of type %d from %" PRIu64
-                     " on to relay '%c' of device %" PRIu64
-                     ", which is not in this mesh",
-                     button, type, from_id, target->relay_command[0],
-                     target->target_node_id);
         } else {
             ESP_LOGW(TAG, "No mesh address found for target device %" PRIu64,
                      target->target_node_id);

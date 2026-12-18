@@ -4,6 +4,8 @@ from turbacz.connection_manager import connection_manager
 from turbacz.ha.bridge import ha_bridge
 from turbacz.websocket import ws_manager
 
+# How long a node's parent changes count towards the RCM mesh warning.
+PARENT_CHANGE_WINDOW = 3600
 
 class StateManager:
     def __init__(self):
@@ -18,6 +20,9 @@ class StateManager:
         self._ping_times: dict[int, list[int]] = {}
         self._presence: dict[int, dict] = {}
         self._announced_relays: list[int] | None = None
+        # The last report of every mesh device, kept while it is offline so
+        # that RCM can show it where it was. Lost when Turbacz restarts.
+        self._mesh: dict[int, dict] = {}
 
     async def update_state(self, relay_id: int, output_id: str, state: int):
         if self.get_state(relay_id, output_id) == state:
@@ -74,6 +79,7 @@ class StateManager:
             "device_roles": self._device_roles,
             "ping_times": self.get_all_device_pings(),
             "presence_states": self._presence,
+            "mesh": self.mesh_snapshot(),
         }
 
         if websocket:
@@ -92,6 +98,67 @@ class StateManager:
 
     def get_device_role(self, device_id: int) -> dict:
         return self._device_roles.get(device_id, {})
+
+    def update_mesh(self, device_id: int, data: dict) -> bool:
+        """Remember where a reporting device sits in the mesh and how it is doing.
+
+        Returns whether the topology changed (a new device, another parent or
+        another root), which RCM should hear about at once.
+        """
+        now = time()
+        old = self._mesh.get(device_id)
+        parent = data["parentId"] or None  # 0: a remote that does not know its gateway
+        root = data.get("isRoot") == 1
+        changes = [at for at in old["changes"] if at > now - PARENT_CHANGE_WINDOW] if old else []
+        previous = old["previous_parent"] if old else None
+        if old and old["parent"] and parent and old["parent"] != parent:
+            changes.append(now)
+            previous = old["parent"]
+        self._mesh[device_id] = {
+            "parent": parent,
+            "root": root,
+            "layer": data.get("meshLayer"),
+            "channel": data.get("radioChannel"),
+            "rssi": data["rssi"],
+            "heap": data["freeHeap"],
+            "uptime": data["uptime"],
+            "clicks": data["clicks"],
+            "firmware": data["firmware"],
+            "disconnects": data.get("disconnects"),
+            "low_heap": data.get("lowHeap"),
+            "peers": data.get("peerCount"),
+            "seen": now,
+            "changes": changes,
+            "previous_parent": previous,
+        }
+        return old is None or old["parent"] != parent or old["root"] != root
+
+    def _remote_gateway(self) -> int | None:
+        """The gateway a remote must be using, when only one can be."""
+        gateways = [device_id for device_id, role in self._device_roles.items() if role.get("gateway")]
+        if len(gateways) > 1:
+            gateways = [device_id for device_id in gateways if self.is_switch_online(device_id)]
+        return gateways[0] if len(gateways) == 1 else None
+
+    def mesh_snapshot(self) -> dict:
+        """Every device's place in the mesh, as RCM draws it.
+
+        A remote's parent is its gateway. Older roots do not say which one
+        forwarded its report; then the only enabled gateway is assumed.
+        """
+        now = time()
+        gateway = self._remote_gateway()
+        nodes = {}
+        for device_id, entry in self._mesh.items():
+            node = {key: value for key, value in entry.items() if key != "changes"}
+            node["inferred"] = False
+            if node["parent"] is None and gateway and self.get_device_role(device_id).get("type") == "remote":
+                node["parent"], node["inferred"] = gateway, True
+            node["parent_changes"] = sum(at > now - PARENT_CHANGE_WINDOW for at in entry["changes"])
+            node["moved"] = entry["changes"][-1] if entry["changes"] else None
+            node["online"] = self.is_switch_online(device_id)
+            nodes[device_id] = node
+        return {"now": now, "nodes": nodes}
 
     def update_presence(self, device_id: int, **fields):
         """Latest occupancy, distance (cm) and radar health of a presence sensor."""
